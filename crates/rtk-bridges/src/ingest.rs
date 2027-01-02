@@ -1031,7 +1031,15 @@ impl Ingest {
 // The configured message.* subscriptions carry the post itself. app_mention
 // describes the same post under a separate delivery ID.
 fn redundant_mention(json: &serde_json::Value) -> bool {
-    json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention")
+    let redundant = json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention");
+    if redundant {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Bridge,
+            "ignoring Slack app_mention; subscribe to message.channels, message.groups and message.im to receive posts"
+        );
+    }
+    redundant
 }
 
 fn slack_json(body: &[u8]) -> Result<serde_json::Value> {

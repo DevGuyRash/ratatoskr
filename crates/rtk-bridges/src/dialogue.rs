@@ -1258,6 +1258,39 @@ struct PairOrigin {
 type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
 
 impl BridgeStore {
+    /// Project verified hold changes incrementally for the member's bridge list.
+    pub async fn matrix_hold(
+        &self,
+        endpoint: &Endpoint,
+        space: SpaceId,
+        bridge: PrincipalId,
+        id: RegistrationId,
+    ) -> Result<bool> {
+        let slot = key("matrix-hold-view", &(endpoint.device(), space, bridge, id))?;
+        let (mut cursor, mut held) = self
+            .get::<(Seq, bool)>(slot.clone())
+            .await?
+            .unwrap_or((Seq(0), false));
+        loop {
+            let page = read(endpoint, space, cursor, PAGE).await?;
+            if page.is_empty() {
+                return Ok(held);
+            }
+            for (record, dialogue) in page {
+                cursor = record.message.seq;
+                if record.sender == bridge
+                    && let Some(Dialogue::MatrixHold {
+                        registration,
+                        held: value,
+                    }) = dialogue
+                    && registration == id
+                {
+                    held = value;
+                }
+            }
+            self.put(slot.clone(), (cursor, held)).await?;
+        }
+    }
     /// Before reporting continuity, prove that the independent home still
     /// serves the original carrier and the registration that introduced Q.
     pub async fn continuing_pair(

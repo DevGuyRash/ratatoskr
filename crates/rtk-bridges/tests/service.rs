@@ -776,6 +776,34 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
     let alice = &s.alice.endpoint;
     let second = another(&s, 40).await;
+    // The pre-renewal format stored the adoption time but no mirror ranges.
+    let db = rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
+    let adopted = |id: rtk_types::RegistrationId| {
+        db.with_txn(|tx| {
+            let key = rtk_codec::to_vec(&("rtk-bridges", "adopted-at", id)).unwrap();
+            Ok(tx
+                .query_row("SELECT value FROM endpoint_kv WHERE key=?1", [key], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap())
+        })
+        .unwrap()
+    };
+    let since = adopted(s.id);
+    db.with_txn(|tx| {
+        for key in [
+            rtk_codec::to_vec(&("rtk-bridges", "mirror-begun", s.id)).unwrap(),
+            rtk_codec::to_vec(&("rtk-bridges", "mirror-current", s.space)).unwrap(),
+        ] {
+            assert_eq!(
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .unwrap(),
+                1
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     let epoch = async || alice.space_info(s.space).await.unwrap().epoch;
     let before = epoch().await;
     assert!(drive(&s, &second).await.unwrap());
@@ -794,6 +822,11 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     .await;
     let replacement = s.bridge.registration(next).await.unwrap();
     assert!(s.bridge.serving(&replacement).await);
+    assert_eq!(
+        adopted(next),
+        since,
+        "a renewal inherits the unread interval"
+    );
     assert!(
         s.bridge
             .registration(pair)
@@ -879,6 +912,15 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
     .await;
     s.bridge.adopt().await.unwrap();
     assert!(s.bridge.serving(&original).await);
+    let event = s
+        .slack_event("restored", "human", "channel", "restored-ts", "back")
+        .await;
+    assert!(
+        s.bridge
+            .ingest_event(&original, Inbound::Event(event), &NoFiles, &*s.m)
+            .await
+            .unwrap()
+    );
     s.says(&s.bob, &s.b, "after").await;
     assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
     assert_eq!(s.texts(), ["before", "after"]);

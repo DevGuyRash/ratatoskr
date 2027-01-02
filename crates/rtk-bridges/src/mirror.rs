@@ -1061,8 +1061,7 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         Ok(())
     }
-    /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
-    /// and an unresolved effect keeps its flight (never retried silently).
+    /// Erase the carrier copy before a new plan replaces its burn watch.
     async fn erase_unsent(&self, id: RegistrationId, flight: &Flight) -> Result<()> {
         self.burn_carried(&Posted {
             message: flight.message,
