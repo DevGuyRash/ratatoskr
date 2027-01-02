@@ -5215,6 +5215,9 @@ async fn warn_expiring(client: &SurfaceClient) {
             stopped.principal, stopped.evidence, stopped.remedy
         );
     }
+    if let Some(why) = result.chip_unused {
+        eprintln!("{why}");
+    }
     if let Some(restricted) = result.server_restricted {
         eprintln!("{restricted}");
     }

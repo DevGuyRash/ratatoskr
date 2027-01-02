@@ -539,6 +539,17 @@ async fn binary_backs_up_restores_and_reads_history() {
     .await;
     assert_ne!(code, Some(0));
     assert_eq!(refused["reply"]["outcome"], "decrypt-failed");
+
+    // §4.4: a device that was set up without the machine's security chip goes on saying so.
+    let (_, status) = rtk(&["daemon", "status"]).await;
+    assert!(
+        status["reply"]["result"]["chip_unused"].is_null(),
+        "{status}"
+    );
+    let why = "this systemd is older than 256";
+    std::fs::write(daemon.state.path().join("endpoint/chip-unused"), why).unwrap();
+    let (_, status) = rtk(&["daemon", "status"]).await;
+    assert_eq!(status["reply"]["result"]["chip_unused"], why, "{status}");
     daemon.stop();
 }
 
