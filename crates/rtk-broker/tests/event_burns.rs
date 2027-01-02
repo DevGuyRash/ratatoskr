@@ -14,6 +14,7 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    a_local_burn_clears_only_one_queue_even_after_restore => local_burn;
     a_conflicting_sender_closes_only_one_space => conflicting_sender;
     a_deletion_cannot_erase_another_message_at_its_position => conflicting_burn;
     a_policy_cannot_take_another_messages_position => conflicting_policy;
@@ -1945,4 +1946,90 @@ async fn deferred_end(env: Env) {
         "{first:?} and {again:?}"
     );
     broker.stop().await;
+}
+
+/// PRD §§8.1, 8.2, 19. No delivery cursor update can account for this deletion.
+async fn local_burn(env: Env) {
+    use rtk_broker::wire::{Accepted, KeptReports, Report, ReportsRead};
+    let (owner, reader, other) = (env.org.identity(), env.org.identity(), env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut one = Client::connect(broker.addr, &env.ca, &reader).await;
+    let mut two = Client::connect(broker.addr, &env.ca, &other).await;
+    let (space, _) = space_with(&mut sender, &mut [&mut one, &mut two]).await;
+    let target = sequenced(&send_text(&mut sender, space, 1, b"shared").await).0;
+    sender.close().await;
+    one.close().await;
+    two.close().await;
+    broker.stop().await;
+    let original = Stores::main(&env);
+    let restored = older_primary(&env).await;
+    let queued = async |stores: &Stores, who: &Identity| {
+        env.query_count_in(
+            stores,
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id=$1 AND seq=$2 AND recipient=$3",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(target.seq.0.try_into().unwrap()),
+                SqlParam::Bytes(who.device.as_bytes().to_vec()),
+            ],
+        )
+        .await
+    };
+    assert_eq!(queued(&restored, &reader).await, 1);
+    let signed = Signed::sign(
+        Receipt::new(
+            ReceiptKind::Burned,
+            ReceiptSubject::Message(target),
+            Issuer::Device(reader.device),
+            now(),
+        )
+        .unwrap(),
+        &reader.key,
+    )
+    .unwrap();
+    let mut first = None;
+    for (stores, live) in [(&original, true), (&restored, false)] {
+        let broker = env
+            .start_with(stores, env.seed, Start::default(), None)
+            .await;
+        if live {
+            let mut one = Client::connect(broker.addr, &env.ca, &reader).await;
+            for _ in 0..2 {
+                open_or_refusal::<Accepted>(
+                    &one.call(&Receipts {
+                        receipts: vec![signed.clone()],
+                    })
+                    .await,
+                )
+                .unwrap();
+            }
+            one.close().await;
+        }
+        assert_eq!(queued(stores, &reader).await, 0);
+        assert_eq!(queued(stores, &other).await, 1);
+        let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
+        let page: KeptReports =
+            open_or_refusal(&sender.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+        assert!(page.reports.contains(&Report::Receipt(signed.clone())));
+        let claims: Vec<_> = page
+            .reports
+            .iter()
+            .filter_map(|item| match item {
+                Report::Receipt(r) if r.statement.queue_device() == Some(reader.device) => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(claims.len(), 1);
+        let claim = claims[0];
+        assert_eq!(
+            claim.verify(&broker.key).unwrap().subject(),
+            &ReceiptSubject::Message(target)
+        );
+        assert_eq!(first.get_or_insert_with(|| claim.clone()), claim);
+        assert_eq!(burned(&mut sender, &broker.key, target).await, None);
+        sender.close().await;
+        broker.stop().await;
+    }
 }

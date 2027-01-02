@@ -3250,6 +3250,7 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 sender,
                 receipt,
                 space,
+                queue,
             } => {
                 if entry.scope() != Scope::Space(*space)
                     || receipt.statement.kind() != rtk_proto::ReceiptKind::Burned
@@ -3257,6 +3258,27 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     || !matches!(receipt.statement.subject(), rtk_proto::ReceiptSubject::Message(r) if r.space == *space)
                 {
                     return Err(StoreError::Refused(Outcome::Malformed));
+                }
+                if let Some(queue) = queue {
+                    let rtk_proto::ReceiptSubject::Message(target) = queue.statement.subject()
+                    else {
+                        return Err(StoreError::Refused(Outcome::Malformed));
+                    };
+                    let slot = queue
+                        .statement
+                        .queue_device()
+                        .ok_or(StoreError::Refused(Outcome::Malformed))?;
+                    if queue.statement.subject() != receipt.statement.subject() {
+                        return Err(StoreError::Refused(Outcome::Malformed));
+                    }
+                    tx.clear_pointer(slot, target.seq).await?;
+                    crate::reports::keep_burn(tx, *sender, queue).await?;
+                    note!(
+                        Debug,
+                        Step::Delivery,
+                        "applied a recipient queue deletion",
+                        seq = target.seq
+                    );
                 }
                 crate::reports::keep_burn(tx, *sender, receipt).await
             }
