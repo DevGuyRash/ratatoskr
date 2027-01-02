@@ -777,6 +777,24 @@ impl crate::BrokerClient {
 }
 
 impl Endpoint {
+    /// Whether the page kept for a move of `space` is one that `key` signed.
+    #[cfg(feature = "test-support")]
+    pub async fn page_signed_by(
+        &self,
+        space: SpaceId,
+        key: rtk_crypto::VerifyingKey,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(held) = server_page(ctx.tx, space)? else {
+                return Ok(false);
+            };
+            let page: Signed<rtk_proto::endpoint_feeds::FeedSnapshot> =
+                rtk_codec::from_slice(&held.page)?;
+            Ok(page.verify(&key).is_ok())
+        })
+        .await
+    }
+
     /// The journal's receipt for the attempt `request` names, with what opens its commitments and
     /// the approvals it consumed. `None` for a use that journals nothing.
     pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {

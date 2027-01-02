@@ -800,6 +800,74 @@ fn a_custodian_takes_a_move_from_a_server_lost_right_after_its_key_change() {
     });
 }
 
+/// The server serves on under its new key. The device keeps a fresh page signed with it, and that
+/// page alone leads the custodian to a later server: nothing is left of the last one that the old
+/// key gave out (§7.6, §7.11).
+#[test]
+fn a_page_kept_after_a_key_change_leads_a_custodian_to_the_next_server() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut a = Seat::new(&world.env, &world.pki, &first, 9271).await;
+        let owner = a.member.endpoint.clone();
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        a.say(space, "under the first key").await;
+        let old = first.verifying_key();
+        sdk::eventually(&owner, || async {
+            owner.page_signed_by(space, old).await.unwrap()
+        })
+        .await;
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+
+        let change = world.change_keys(world.env.seed).await;
+        let present = change.verify().unwrap().broker;
+        let line = rtk_broker::KeyLine::new(vec![change.clone()]);
+        owner.take_server_changes(old, line).await.unwrap();
+        assert!(!owner.page_signed_by(space, present).await.unwrap());
+        let changed = world.start(world.env.seed, None).await.unwrap();
+        a.client = BrokerClient::start(
+            owner.clone(),
+            connector(&world.env, &world.pki, changed.local_addr()),
+        );
+        a.client.connected(sdk::WAIT).await.unwrap();
+        a.say(space, "under the second key").await;
+        sdk::eventually(&owner, || async {
+            owner.page_signed_by(space, present).await.unwrap()
+        })
+        .await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        changed.shutdown().await;
+
+        // What the change itself left for this case would hide a missing fresh page.
+        std::fs::remove_file(world.env.path("first").join("custody-pages.rce")).unwrap();
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        assert!(proposal.custody_page.is_empty());
+        moves(&world, &a, space, SECOND).await.shutdown().await;
+        let moves = owner.moved_from_home(space).await.unwrap();
+        assert_eq!(moves.len(), 1);
+        let home = rtk_testkit::private_tempdir().unwrap();
+        let custodian = custodian(home.path()).await;
+        custodian.pin_feed(old).unwrap();
+        custodian
+            .follow_history(present, std::slice::from_ref(&change))
+            .await
+            .unwrap();
+        assert_eq!(
+            rtk_custodian::serve::answer_gate(&custodian, GateCall::Follow { space, moves }).await,
+            GateAnswer::Done
+        );
+    });
+}
+
 async fn custodian(home: &std::path::Path) -> rtk_custodian::Custodian {
     use std::num::NonZeroUsize;
     let clock = Arc::new(rtk_env::SystemClock);
