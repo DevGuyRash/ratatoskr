@@ -134,9 +134,9 @@ Inspection and installation refuse a device already removed or revoked in the su
 
 ## Separate work
 
-- Independent destination storage, migration of unrelated spaces and remote coordination need an independently established source and completeness proof.
+- Spaces that never named a replacement, and the bridged conversation of two people, cannot go on without the old stores.
 - A gap inside the common history or an incomplete journal needs repair before an appointment. For a missing end, see [When the checkpoint is behind](#when-the-checkpoint-is-behind).
-- Two servers claiming the same space on independent copies need retirement and reconciliation. The shared fence only controls writers using that storage.
+- The shared fence only controls writers using that storage. Against a former server that comes back with stores of its own, each member's device holds the decision: it has closed the old space and accepts nothing more in it.
 - Changes of voting device and progress after losing a voting device still need separate work.
 
 ## What a candidate can trust
@@ -145,7 +145,7 @@ The operator attaches the original fenced primary (or its synchronous failover) 
 
 The primary and applied authority journal establish the space ID, policy generation, eligible broker keys, membership lock, committed roster, device keys, rights and current holder. A member can carry signatures between machines. A member cannot supply the root of trust, declare a roster, reserve an empty space at the candidate or choose which restrictions to copy. A signature under a predecessor key supplied by the proposer solves none of those problems. Even a genuine former roster can be obsolete.
 
-An existing space needs a policy naming eligible replacements while its sequencer is still available. Absence means nobody is eligible. For independent destination storage a deployment would also need to establish the source and space binding independently of the proposer before the outage, preserve an authenticated snapshot and complete suffix, and have access to the latest independent authority and execution evidence. Without those inputs refuse the move. A signed bundle of selected messages cannot establish completeness.
+An existing space needs a policy naming eligible replacements while its sequencer is still available. Absence means nobody is eligible. A replacement with stores of its own can never show that it has everything. It takes over only the way described in [Without the old stores](#without-the-old-stores), where the members vouch for the history and agree to what is missing.
 
 ## What the members sign
 
@@ -225,6 +225,27 @@ Each other person uses `{"step":"consent","invitation":"…"}` on the device whe
 The organizer runs `rtk space recover --args @FILE` with `{"step":"opening","space":"DESTINATION_ID"}` and gives the result to the operator. The opening commits to the exact planned policy, group and main thread. It includes the home service’s signed check for this organizer and agreement. Keep the old ordering service stopped. The operator must use the opening within five minutes of the check. If the check expires before retirement, repeat `opening` when home is available. The agreement and group stay the same. After an interruption always try the saved original opening first. After retirement the recorded switch finishes even if the check has since expired. After recording the agreements, use `rtk operator succession --config CONFIG --open FILE`. The primary saves the old space’s retirement and the new group’s identity under the same writer lock. Both old journal fences advance before the new policy and first roster entry are written. The configured replacement completes an interrupted switch at startup. Run the same command again to retrieve the same receipt. Keep the old journals and the original opening.
 
 On the organizer’s agreeing device run `rtk space recover --args @FILE` with `{"step":"activate","receipt":"…"}`. On receipt verification the device closes the old space and creates the new group in one transaction. Repeat the same step after an interruption. The old name stays with old records and outstanding reservations. The signed receipt lists each remaining allowance. The old ledger charges settled amounts, disputed maxima and open reservations under the retirement lock. Active calls still occupy their slots. If every slot is occupied, the new ceiling stays at zero. Later refunds in the old ledger do not automatically increase it. For each answer the organizer runs the `admit` step with the member’s `offer`. The Add goes through ordinary admission checks. If the home service disappears after retirement, a new Add waits once its check expires. Restore the same home service and repeat `admit` with the same offer. The organizer’s daemon renews the check. If the invitation or consent expired, repeat `invitations` and have the named member repeat `consent` on the agreeing device. Only after the commit is accepted does the organizer return the Welcome to its recipient. Repeating the step retrieves the original Welcome. On that member’s consenting device run the `enter` step with the server’s `receipt` and that `welcome`. The device verifies both before switching spaces. The member can collect a Welcome days later if their consent stood when the server accepted the Add and their rules still allow the join.
+
+### Without the old stores
+
+Use this if the old server's disk is gone, or if its operator signed two different histories and gives nothing out (§7.7). The replacement has empty stores of its own and was named by the members before the loss. It gets nothing of the old server. The members go on as a fresh conversation from the last point that they can all prove, by the steps above with these differences:
+
+1. The operator of the replacement runs `rtk operator succession --config CONFIG` and gives the members the `key` it prints.
+2. The member who was there longest runs `rtk space recover --args @FILE` with `{"step":"rebuild","space":"SPACE_ID","server":"KEY"}`. The device describes the rules, the members' certificates and the signed history that it holds. Give the result privately to the operator within five minutes.
+3. The operator runs `rtk operator rebuild --config CONFIG --report FILE`. It shows the people, the last position and what will be missing, and signs nothing. If the old server's authority journal can still be read, add `--former OLD_CONFIG`. Only that journal is needed. Check over another channel that these people ask for it. Then repeat the command with `--accept`. It returns the `offer`. Once everybody has agreed to an appointment, the command returns the same offer again.
+4. Continue with `history`, `appoint`, `agree`, `certify` and `assemble`. Every device compares the offer with its own copy. Rules, common members and keys have to be the same. Nobody goes on whom any participating device or the old journal knows to be removed or revoked. Name the remaining people in `members` if the list differs.
+5. After `--agreements` the operator gives the organizer the returned `work`. If the old server was also the home of the organizer's organization, no home can check the organizer's device any more. The replacement's operator does it in that result. Give it as `work` with `opening`, and a newer one with `admit` if more than five minutes have passed. To get a newer one, stop the replacement and repeat `--agreements`. If the organization has a home that still answers, leave `work` out. The operator names that home's key at `rebuild` with `--home KEY`. A device refuses the operator's check as long as its own home is another server.
+
+Each person reads what is lost before agreeing, and `rtk space recovery` repeats it afterwards:
+
+- **Files.** A file that no member downloaded is gone. The replacement answers for no file of the old conversation.
+- **Messages.** What only some members received after the common point does not count any more. What reached nobody is gone.
+- **Deletions.** Each agreement carries the deletions that this device can prove, at most 1,024 and the newest first. Every other device applies them before it opens the new conversation. Deletions in the old journal are applied the same way. One that reached neither is unknown.
+- **Removals.** Without the old journal, a removal that no participant knows of stays unknown. The confirmation says so and asks to check the names.
+- **Spending limits.** They start at zero, because nobody can show what was spent. An administrator of the new conversation sets them again.
+- **Outside actions.** Every unfinished one counts as `outcome-unknown`. Its executor settles it from its own records.
+
+A device that was away for the whole time takes the same receipt and Welcome as the others. It checks the members' votes against its own copy and asks the old server nothing. If the home organization's directory is gone too, device lookups get no newer. Once they are older than the space allows, no further person can be admitted until the organization has a directory again.
 
 ### Checking an interrupted outside call
 

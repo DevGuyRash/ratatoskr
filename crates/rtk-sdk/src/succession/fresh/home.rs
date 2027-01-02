@@ -1,6 +1,7 @@
 //! Organizer's home check before retirement and each new Add (PRD §§5.1 and 18.4).
 //! The old server may have stopped sequencing the space. Its organization's
-//! authority is still needed. Never use the replacement as that authority.
+//! authority is still needed. The replacement is never used as that authority, except for an organizer
+//! whose home was the lost server itself ([`super::super::lost::home_key`]).
 use super::{Plan, admission::agreed_device, agreement_id, prepared};
 use crate::{BrokerClient, Result, endpoint::Ctx, facts};
 use rtk_broker::succession::fresh::HomeCheck;
