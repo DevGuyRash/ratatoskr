@@ -2726,6 +2726,14 @@ where
                 .ok()?,
             ]);
         }
+        // A replacement says which files it lacks. This broker keeps none.
+        if frame.op == rtk_broker::succession::FILES {
+            let lacks = rtk_broker::blob::FileRecovery::default();
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&lacks).ok()?,
+                ..frame.clone()
+            }]);
+        }
         if frame.is::<SessionClose>() {
             *end = true;
             return None;
