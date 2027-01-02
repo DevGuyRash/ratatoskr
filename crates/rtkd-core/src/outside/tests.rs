@@ -12,6 +12,7 @@ fn office(runtime: &Path) -> Office {
     }
 }
 /// The second process's side, for a test that starts the one that asks.
+#[cfg(target_os = "linux")]
 pub(crate) async fn answer(channel: UnixStream, runtime: std::path::PathBuf) -> Result<()> {
     serve(channel, Arc::new(office(&runtime))).await
 }

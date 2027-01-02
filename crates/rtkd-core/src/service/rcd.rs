@@ -1,7 +1,8 @@
 //! The rc.d scripts of a FreeBSD system install (PRD §17.5 "FreeBSD"), as text.
 //!
-//! `daemon(8)` runs each program under its own account, writes what it says to a file and starts it
-//! again however it ends. A script is on unless the administrator turns it off in `rc.conf`, since
+//! `daemon(8)` runs each program, writes what it says to a file and starts it again however it ends.
+//! A custodian has its own account from the start. A service gets its own in the jail that root makes
+//! for it ([`super::enclosure`]). A script is on unless the administrator turns it off in `rc.conf`, since
 //! the installer put it there for that. What it holds is static text, checked names and the
 //! checked path of the executable, so nothing in it needs quoting.
 use super::{
