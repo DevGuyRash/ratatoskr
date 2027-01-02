@@ -144,7 +144,11 @@ impl DispatchContext {
     }
 
     /// A program that the launcher does not confine acts here as the agent `who`.
-    pub(crate) fn unconfined_agent(&self, who: &str) {
+    pub(crate) fn unconfined_agent(&self, principal: rtk_types::PrincipalId, who: &str) {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        self.lifecycle.adapters.outside(principal);
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let _ = principal;
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",
@@ -287,7 +291,7 @@ impl DispatchContext {
         let binding = crate::api::RunBinding {
             endpoint: self.endpoint()?,
             state_dir: self.state_dir.clone(),
-            class,
+            class: watch::channel(Some(class)).1,
         };
         let token = self.agents.lend_run(&self.tokens, binding).await?;
         let caller = ApiCaller {
@@ -596,22 +600,35 @@ async fn dispatch_scoped(
     let context = if let Some(caller) = caller {
         let mut scoped = (*context).clone();
         scoped.caller = Some(caller);
-        if let Some(run) = context.agents.run(caller.token).await {
+        if let Some(mut run) = context.agents.run(caller.token).await {
+            let class = (*run
+                .class
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| Error::denied("agent run ended before classification"))?)
+            .ok_or_else(|| Error::denied("missing agent run class"))?;
+            if !context.tokens.is_active(caller.token) {
+                return Err(Error::denied("agent run ended"));
+            }
             // An activated agent acts for the principal that was woken, at the class its run
             // really has (PRD §12.6).
             activated = Some(run.endpoint.principal());
-            if run.class.enforcement != rtk_types::EnforcementClass::X2 {
-                context.unconfined_agent(&run.endpoint.principal().to_string());
+            if class.enforcement != rtk_types::EnforcementClass::X2 {
+                context.unconfined_agent(
+                    run.endpoint.principal(),
+                    &run.endpoint.principal().to_string(),
+                );
             }
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
-            scoped.classes.enforcement = run.class.enforcement;
-            scoped.classes.custodian = run.class.custodian;
+            scoped.classes.enforcement = class.enforcement;
+            scoped.classes.custodian = class.custodian;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
             // An agent that the launcher confines has a credential of its run, never this one. With
             // `up` the operator makes the agent.
             if operation != OperationId::Up {
                 context.unconfined_agent(
+                    endpoint.principal(),
                     &crate::api::agent_name(&state_dir)
                         .unwrap_or_else(|| endpoint.principal().to_string()),
                 );

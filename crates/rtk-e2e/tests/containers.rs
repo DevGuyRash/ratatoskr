@@ -364,6 +364,30 @@ fn agent_in_a_container_of_its_own(deployment: &mut Deployment, work: &Path) {
         .unwrap();
     assert!(!gone.success(), "a process of the agent outlived its run");
 
+    // The last run stays in status. A new connection cannot attest to it.
+    let standing = |confined: bool| {
+        let args = json!({"space": space}).to_string();
+        eventually(
+            "the other member sees the agent's current enforcement",
+            || {
+                let view = result(alice.ask(deployment, &["space", "get", "--args", &args]));
+                view["member_classes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["principal"] == bob.principal())
+                    .and_then(|row| row["declared_enforcement"].as_str())
+                    .filter(|class| (*class == "X2") == confined)
+                    .map(|_| ())
+                    .ok_or_else(|| view.to_string())
+            },
+        );
+    };
+    standing(true);
+    must(deployment.compose().args(["restart", "agent"]));
+    standing(false);
+    assert_eq!(shown(deployment, bob.principal())["enforcement"], "X2");
+
     // The service's own agent, for which the container as shipped is, uses a secret from there. No
     // agent could let in the device that confirmed it.
     deployment.link_device();

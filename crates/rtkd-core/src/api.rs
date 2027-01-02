@@ -202,7 +202,8 @@ impl AgentState {
 pub(crate) struct RunBinding {
     pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
     pub state_dir: PathBuf,
-    pub class: rtk_adapters::activation::RunClass,
+    /// An early API call waits for the keeper's observation, without holding the directory lock.
+    pub class: watch::Receiver<Option<rtk_adapters::activation::RunClass>>,
 }
 
 /// The most agents one installation holds.
@@ -507,15 +508,6 @@ impl AgentDirectory {
         let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
         self.0.lock().await.runs.insert(token.id(), binding);
         Ok(token)
-    }
-    pub(crate) async fn classify_run(
-        &self,
-        token: TokenId,
-        class: rtk_adapters::activation::RunClass,
-    ) {
-        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
-            binding.class = class;
-        }
     }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
         // A request already dispatched must never see a live token without its run binding.

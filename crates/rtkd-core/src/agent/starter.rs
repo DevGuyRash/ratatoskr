@@ -126,6 +126,23 @@ type Whom = Option<PrincipalId>;
 /// The connection to a starter. It is empty once a question on it went unanswered.
 type Link = Arc<Mutex<Option<LocalStream>>>;
 
+/// Only the same authenticated container connection can vouch for a previous run.
+#[derive(Clone)]
+pub(super) struct Container {
+    reach: Reach,
+    link: std::sync::Weak<Mutex<Option<LocalStream>>>,
+}
+impl Container {
+    pub(super) fn current(&self) -> bool {
+        self.reach
+            .starter
+            .links
+            .borrow()
+            .get(&self.reach.whom)
+            .is_some_and(|link| self.link.ptr_eq(&Arc::downgrade(link)))
+    }
+}
+
 /// The starters of an installed service's operator that are connected.
 pub struct Starter {
     listener: PeerListener,
@@ -336,6 +353,13 @@ impl Reach {
     /// Whether what this starts runs in a container that holds it.
     pub(super) fn contains(&self) -> bool {
         self.whom.is_some()
+    }
+    pub(super) fn container(&self) -> Option<Container> {
+        self.whom?;
+        Some(Container {
+            reach: self.clone(),
+            link: Arc::downgrade(self.starter.links.borrow().get(&self.whom)?),
+        })
     }
     /// Why nothing starts the agent while no starter is connected.
     pub(super) fn absent(&self) -> &'static str {
@@ -603,14 +627,18 @@ impl Runs<'_> {
             }
             Ask::State(id) => {
                 // While its keeper lives, also one that has not taken its lock yet, it has the run.
-                let found = match self.held.get_mut(&id).map(Run::poll) {
-                    Some(Ok(state)) => Ok(Found {
-                        state,
-                        recorded: true,
-                    }),
-                    Some(Err(error)) => Err(super::domain(error)),
-                    None => Found::of(&self.place.record(id), None),
-                };
+                let found =
+                    match self.held.get_mut(&id).map(Run::poll) {
+                        Some(Ok(state)) => Ok(Found {
+                            state,
+                            recorded: true,
+                            confined: self.held.get(&id).and_then(Run::class).is_some_and(
+                                |class| class.enforcement == rtk_types::EnforcementClass::X2,
+                            ),
+                        }),
+                        Some(Err(error)) => Err(super::domain(error)),
+                        None => Found::of(&self.place.record(id), None),
+                    };
                 match found {
                     Ok(found) => {
                         if found.state != Recovered::Ending {

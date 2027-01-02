@@ -193,7 +193,10 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
     let operation = request.operation();
     let context = &live.parent;
     if !live.is_confined() {
-        context.unconfined_agent(&live.delegate.principal.to_string());
+        context.unconfined_agent(
+            context.endpoint()?.principal(),
+            &live.delegate.principal.to_string(),
+        );
     }
     // The daemon may have stopped the endpoint since this delegate was created.
     let endpoint = context.endpoint()?;

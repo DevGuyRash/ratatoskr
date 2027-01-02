@@ -1580,7 +1580,9 @@ impl EndpointRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let view = adapters.map(|adapters| adapters.view(self.principal));
+        let view = adapters
+            .as_ref()
+            .map(|adapters| adapters.view(self.principal));
         classes.wake_tier = view
             .as_ref()
             .map_or(rtk_types::WakeTier::E, |v| v.wake_tier);
@@ -1594,6 +1596,14 @@ impl EndpointRuntime {
             && peer.confines(self.principal).await?
         {
             view?;
+            classes.enforcement = rtk_types::EnforcementClass::X2;
+            classes.unmediated_paths.clear();
+            return Some(classes);
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Some(adapters) = adapters
+            && adapters.confines(self).await
+        {
             classes.enforcement = rtk_types::EnforcementClass::X2;
             classes.unmediated_paths.clear();
             return Some(classes);
