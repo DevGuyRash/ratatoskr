@@ -211,7 +211,8 @@ enum RecoveryStep {
     Change {
         #[command(flatten)]
         sealed: SealedCode,
-        /// Rotate to a fresh PKCS#11 recovery signer instead of a printed code.
+        /// Rotate to a fresh PKCS#11 recovery signer instead of a printed code. It only signs, so
+        /// this also shows a backup code that opens your backups.
         #[arg(long)]
         next_signer: Option<PathBuf>,
     },
@@ -244,6 +245,19 @@ enum RecoveryStep {
         /// Your identity, as the sheet with the code names it.
         #[arg(long)]
         principal: rtk_types::PrincipalId,
+    },
+    /// Get a backup code of its own, where your recovery key only signs and so opens nothing (an
+    /// OpenPGP card, a key on a PKCS#11 token). It is shown once. It opens backups and recovers
+    /// nothing. Give the `recovery_key` this prints once to `rtk backup create --recovery-key`.
+    BackupCode {
+        /// Your identity.
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// The recovery key that signs for the code: the selection of a PKCS#11 key, or a file that
+        /// names `agent_file` and `binding_file` of an external recovery key. Without it only a user
+        /// installation takes the code.
+        #[arg(long)]
+        signer: Option<PathBuf>,
     },
     /// As administrator, give one backup and its private key directly to the empty
     /// installed custodian. It restarts to adopt them. Keep the key away from agents.
@@ -278,10 +292,10 @@ enum RecoveryStep {
         discard_secrets: bool,
     },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
-    /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
-    /// made, and it may have been replaced since.
+    /// `rtk secret restore --key-file` takes. This says first which code it is: your recovery code or
+    /// backup code when the backup was made, which may have been replaced since.
     OpenBackup {
-        /// What `rtk backup create` wrote, or a file with what `rtk --json secret backup` printed.
+        /// What `rtk backup create` or `rtk backup fetch` wrote, or a file with what `rtk --json secret backup` printed.
         #[arg(long)]
         backup: PathBuf,
         /// Where the key goes: a new file.
@@ -1254,7 +1268,8 @@ struct InstallArgs {
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
     #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
     partner_orgs: Vec<String>,
-    /// What `rtkd recovery backup-key` printed, for a service without a compared recovery signer.
+    /// What `rtkd recovery backup-key` printed, for a service without a compared recovery signer, or
+    /// `rtkd recovery backup-code` for any.
     #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
     backup_keys: Vec<String>,
 }
@@ -1666,6 +1681,9 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
+                }
+                RecoveryStep::BackupCode { principal, signer } => {
+                    rtkd_core::recovery::backup_code(principal, signer.as_deref()).await
                 }
                 #[cfg(any(
                     target_os = "linux",

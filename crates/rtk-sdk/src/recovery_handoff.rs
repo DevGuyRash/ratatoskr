@@ -25,16 +25,39 @@ pub struct ReleasedCode {
     pub code: HpkeEnvelope,
 }
 
+/// The backup code of its own that its person named last, and the recovery signer in force then.
+const BACKUP_CODE: &[u8] = b"backup-code";
+
+/// A backup code that signs for itself. The external recovery key that granted it need not count any
+/// more for the paper to open backups, but a role that was revoked names nothing.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnCode {
+    binding: Signed<BackupKeyBinding>,
+    beside: Option<VerifyingKey>,
+}
+
 /// What a principal's backups can be sealed to on this device (§7.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackupRecipient {
     /// The key of the recovery code in force, which its holder has.
     Code(X25519Public),
+    /// The key of a backup code of its own, which its holder has and which recovers nothing.
+    Own(X25519Public),
     /// The code is still sealed on this device: nobody could open the backup once it is lost.
     Unwritten,
-    /// The code in force never said what to seal to here. It says so when it is typed into the
-    /// recovery client. A signer that is no code, such as a card, never can.
+    /// The recovery signer in force never said what to seal to here. A code says so when it is typed
+    /// into the recovery client. A signer that only signs names a backup code there.
     Unknown,
+}
+
+impl BackupRecipient {
+    /// The key to seal to, where a person holds what opens it.
+    pub fn key(self) -> Option<X25519Public> {
+        match self {
+            Self::Code(key) | Self::Own(key) => Some(key),
+            Self::Unwritten | Self::Unknown => None,
+        }
+    }
 }
 
 /// The marker of the recovery signer this endpoint generated for `principal`.
@@ -203,48 +226,78 @@ impl Endpoint {
             .await
     }
 
-    /// Seal this principal's backups from now on to the key its recovery code names (§7.9). Refused
-    /// (`signature-invalid`) unless the code in force signed that, for this principal.
-    pub async fn bind_backup_key(&self, binding: Signed<BackupKeyBinding>) -> Result<()> {
+    /// Seal this principal's backups from now on to the key `binding` names (§7.9): the last one
+    /// named counts. Refused (`signature-invalid`) unless the recovery signer in force signed it, or a
+    /// live external recovery key (§4.11). With `on_this_computer` a backup code that nobody else
+    /// vouches for is taken too, as long as nothing better is known: any program of the account can
+    /// name one, so an installed service never takes it. An older one than the one that counts is
+    /// `policy-denied`.
+    pub async fn bind_backup_key(
+        &self,
+        binding: Signed<BackupKeyBinding>,
+        on_this_computer: bool,
+    ) -> Result<()> {
         self.run(move |ctx| {
-            if !names(ctx, &binding)? {
+            let principal = ctx.principal()?;
+            let (known, held) = recipient(ctx)?;
+            let statement = &binding.statement;
+            if held.as_ref() == Some(&binding) {
+                return Ok(());
+            }
+            if statement.made_at.is_some_and(|at| at.is_ahead_of(ctx.now)) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let older = held
+                .as_ref()
+                .is_some_and(|held| held.statement.made_at > statement.made_at);
+            let Some(code) = &statement.code else {
+                if !names(ctx, &binding)? {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                // A recovery code may take the place of a backup code. A signer that made two backup
+                // codes means the newer one.
+                if older && statement.made_at.is_some() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                ctx.tx.delete(kind::SINGLETON, BACKUP_CODE)?;
+                return ctx.tx.put(kind::SINGLETON, BACKUP_KEY, &binding);
+            };
+            if statement.principal != principal || binding.verify(&code.signer).is_err() {
                 return Err(Outcome::SignatureInvalid.into());
             }
-            ctx.tx.put(kind::SINGLETON, BACKUP_KEY, &binding)
+            let beside = in_force(ctx, principal)?;
+            if code.role.is_some() {
+                let counts = match beside {
+                    Some(signer) => usable(ctx, principal, signer)?,
+                    None => true,
+                };
+                if !counts || !granted(ctx, &binding, false)? {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+            } else if !on_this_computer {
+                return Err(Outcome::SignatureInvalid.into());
+            } else if known.key().is_some()
+                && held.as_ref().is_none_or(|held| !vouched_by_nobody(held))
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if older {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            ctx.tx
+                .put(kind::SINGLETON, BACKUP_CODE, &OwnCode { binding, beside })
         })
         .await
     }
 
     /// What this principal's backups can be sealed to here now.
     pub async fn backup_recipient(&self) -> Result<BackupRecipient> {
-        self.run(|ctx| {
-            let principal = ctx.principal()?;
-            let facts = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            // A change made on another device carries the new code's own binding.
-            let held = match facts
-                .recovery_changes
-                .last()
-                .and_then(|change| change.rotation.statement.backup_key.as_deref())
-            {
-                Some(binding) => Some(binding.clone()),
-                None => ctx
-                    .tx
-                    .get::<Signed<BackupKeyBinding>>(kind::SINGLETON, BACKUP_KEY)?,
-            };
-            let Some(binding) = held else {
-                return Ok(BackupRecipient::Unknown);
-            };
-            // What a code said ends with it.
-            Ok(if !names(ctx, &binding)? {
-                BackupRecipient::Unknown
-            } else if unwritten(ctx, binding.statement.principal)? {
-                BackupRecipient::Unwritten
-            } else {
-                BackupRecipient::Code(binding.statement.key)
-            })
-        })
-        .await
+        self.run(|ctx| Ok(recipient(ctx)?.0)).await
+    }
+
+    /// Who said so, for a custodian that checks it again.
+    pub async fn backup_key_binding(&self) -> Result<Option<Signed<BackupKeyBinding>>> {
+        self.run(|ctx| Ok(recipient(ctx)?.1)).await
     }
 
     /// The code this device made that is in force and that nobody wrote down yet. One that never came
@@ -581,6 +634,110 @@ pub(crate) fn in_force(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<V
     Ok(facts
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
         .recovery_key())
+}
+
+/// What backups are sealed to, and the word that says so: a backup code that an external recovery key
+/// granted, else what the recovery signer in force named last, else a backup code made on this
+/// computer.
+pub(crate) fn recipient(ctx: &Ctx<'_>) -> Result<(BackupRecipient, Option<Signed<BackupKeyBinding>>)> {
+    let principal = ctx.principal()?;
+    let facts =
+        crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let own = ctx.tx.get::<OwnCode>(kind::SINGLETON, BACKUP_CODE)?;
+    if let Some(own) = &own
+        && own.binding.statement.code.as_ref().is_some_and(|code| code.role.is_some())
+    {
+        // A new recovery code ends it, as it ends what the signer before it said.
+        let signer = in_force(ctx, principal)?;
+        let counts = match signer {
+            Some(signer) => usable(ctx, principal, signer)?,
+            None => true,
+        };
+        if signer == own.beside && counts && granted(ctx, &own.binding, true)? {
+            return Ok((
+                BackupRecipient::Own(own.binding.statement.key),
+                Some(own.binding.clone()),
+            ));
+        }
+    }
+    // A change made on another device carries the new signer's own binding.
+    let mut named: Option<Signed<BackupKeyBinding>> = None;
+    for binding in [
+        facts
+            .recovery_changes
+            .last()
+            .and_then(|change| change.rotation.statement.backup_key.as_deref().cloned()),
+        ctx.tx.get(kind::SINGLETON, BACKUP_KEY)?,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        // What a signer said ends with it.
+        if names(ctx, &binding)?
+            && named
+                .as_ref()
+                .is_none_or(|held| held.statement.made_at < binding.statement.made_at)
+        {
+            named = Some(binding);
+        }
+    }
+    let missing = match named {
+        Some(binding) if !unwritten(ctx, principal)? => {
+            let key = binding.statement.key;
+            let known = match binding.statement.made_at {
+                Some(_) => BackupRecipient::Own(key),
+                None => BackupRecipient::Code(key),
+            };
+            return Ok((known, Some(binding)));
+        }
+        Some(_) => BackupRecipient::Unwritten,
+        None => BackupRecipient::Unknown,
+    };
+    Ok(match own {
+        Some(own) if vouched_by_nobody(&own.binding) => (
+            BackupRecipient::Own(own.binding.statement.key),
+            Some(own.binding),
+        ),
+        _ => (missing, None),
+    })
+}
+
+/// Whether only the computer it was made on takes this backup code.
+fn vouched_by_nobody(binding: &Signed<BackupKeyBinding>) -> bool {
+    binding
+        .statement
+        .code
+        .as_ref()
+        .is_some_and(|code| code.role.is_none())
+}
+
+/// Whether an external recovery key of this principal granted the backup code of `binding`. Once it
+/// did, `expired` lets the code go on after the role ended by itself. One that was revoked may have
+/// been in somebody else's hands.
+fn granted(ctx: &Ctx<'_>, binding: &Signed<BackupKeyBinding>, expired: bool) -> Result<bool> {
+    use rtk_identity::BindingState;
+    let bounds = ctx.bounds()?;
+    let mut counts = false;
+    for role in crate::identity_bindings::live(ctx, ctx.principal()?)? {
+        if !binding.statement.granted_by(&role).unwrap_or(false) {
+            continue;
+        }
+        let head = crate::facts::marks(ctx.tx)?
+            .kt_at
+            .ok_or(Outcome::PolicyInputStale)?;
+        match role.state(
+            ctx.now,
+            bounds.external_key_status_polling(),
+            ctx.now,
+            head,
+            bounds.kt_max_staleness(),
+        )? {
+            BindingState::Live | BindingState::ExternalStatusStale => counts = true,
+            BindingState::Expired => counts |= expired,
+            BindingState::Revoked | BindingState::Suspect => return Ok(false),
+        }
+    }
+    Ok(counts)
 }
 
 /// Whether the recovery code in force is the one this device made and nobody has on paper yet.

@@ -127,7 +127,7 @@ pub use recertification::{
     CarriedDecision, IdentitySequenced, recertified, same_statement as same_decision,
 };
 pub use recovery::{
-    BACKUP_KEY_BINDING, BackupKeyBinding, CONTROLLER_HANDOVER, CodeChangeRequest, ControllerGrant,
+    BACKUP_CODE_GRANT, BACKUP_KEY_BINDING, BackupCode, BackupCodeGrant, BackupKeyBinding, CONTROLLER_HANDOVER, CodeChangeRequest, ControllerGrant,
     ControllerHandover, KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore,
     RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner,
     RecoverySignerId, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,

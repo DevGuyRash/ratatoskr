@@ -1053,6 +1053,9 @@ enum Command {
     Backup {
         recovery: rtk_crypto::X25519Public,
         rotations: Vec<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+        /// Who says that the key is that of the person's code. Only an installed custodian asks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        named: Option<Box<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
         declaration: String,
         /// The secrets that may go in, as the daemon found them to stand.
         standing: rtk_custodian::backup::Standing,
@@ -1678,6 +1681,7 @@ impl CustodianPeer {
         &self,
         recovery: rtk_crypto::X25519Public,
         rotations: Vec<rtk_proto::Signed<rtk_identity::RecoveryKeyRotation>>,
+        named: Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>,
         declaration: String,
         standing: rtk_custodian::backup::Standing,
     ) -> Result<(
@@ -1707,6 +1711,7 @@ impl CustodianPeer {
                 .command(encode(&Command::Backup {
                     recovery,
                     rotations,
+                    named: named.map(Box::new),
                     declaration,
                     standing,
                 })?)
@@ -1722,7 +1727,7 @@ impl CustodianPeer {
             Answer::Refused(Outcome::CapabilityAbsent) if matches!(self, Self::Service(_)) => {
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
-                    "the installed custodian cannot verify this recovery code. Finish device admission with the original answer and comparison code, then check the identity journal and retry",
+                    "the installed custodian cannot verify the code that opens this backup, so it made none. Finish device admission with the original answer and comparison code, then check the identity journal and retry. For a backup code that an external recovery key signed, an administrator gives what `rtkd recovery backup-code` printed to `rtkd install --backup-key SERVICE=FILE`",
                 ))
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),
@@ -2862,11 +2867,12 @@ impl Calls {
             Ok(Command::Backup {
                 recovery,
                 ref rotations,
+                ref named,
                 ..
             }) if self
                 .installed
                 .as_ref()
-                .is_some_and(|installed| !installed.seals_to(recovery, rotations)) =>
+                .is_some_and(|installed| !installed.seals_to(recovery, rotations, named.as_deref())) =>
             {
                 Answer::Refused(Outcome::CapabilityAbsent)
             }

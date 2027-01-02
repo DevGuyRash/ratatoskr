@@ -73,6 +73,11 @@ pub enum OpaqueOperation {
         login: OpaqueLoginId,
         offset: u32,
     },
+    /// The same file for a device whose person has the code that opens it and no passphrase.
+    FetchBackup {
+        request: Signed<rtk_authority::BackupControl>,
+        offset: u32,
+    },
 }
 
 impl rtk_proto::FrameBody for OpaqueOperation {
@@ -89,7 +94,10 @@ impl OpaqueOperation {
                 authorization.statement.purpose
             }
             Self::Login { purpose, .. } => *purpose,
-            Self::ReadBackup { .. } | Self::Backup(_) | Self::FinishBackup(_) => return true,
+            Self::ReadBackup { .. }
+            | Self::FetchBackup { .. }
+            | Self::Backup(_)
+            | Self::FinishBackup(_) => return true,
             _ => return false,
         };
         purpose == OpaquePurpose::BackupRetrieval
@@ -106,6 +114,7 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
         | OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
         OpaqueOperation::ReadBackup { .. }
+        | OpaqueOperation::FetchBackup { .. }
         | OpaqueOperation::Backup(_)
         | OpaqueOperation::FinishBackup(_) => OpaquePurpose::BackupRetrieval,
         OpaqueOperation::Finish(_) => return Ok(()),
@@ -202,15 +211,25 @@ struct Download {
 #[cfg(feature = "opaque")]
 impl Download {
     fn take(&mut self) -> AuthorityResponse {
-        let end = (self.next + rtk_authority::BACKUP_PART).min(self.bytes.len());
-        let bytes = self.bytes[self.next..end].to_vec();
-        self.next = end;
-        AuthorityResponse::BackupPart {
-            principal: self.principal,
-            total: self.bytes.len() as u32,
-            digest: self.digest,
-            bytes,
-        }
+        let part = backup_part(self.principal, &self.bytes, self.digest, self.next);
+        self.next = (self.next + rtk_authority::BACKUP_PART).min(self.bytes.len());
+        part
+    }
+}
+
+#[cfg(feature = "opaque")]
+fn backup_part(
+    principal: PrincipalId,
+    backup: &[u8],
+    digest: [u8; 32],
+    offset: usize,
+) -> AuthorityResponse {
+    let end = (offset + rtk_authority::BACKUP_PART).min(backup.len());
+    AuthorityResponse::BackupPart {
+        principal,
+        total: backup.len() as u32,
+        digest,
+        bytes: backup[offset..end].to_vec(),
     }
 }
 
@@ -262,6 +281,17 @@ impl Sessions {
                     AuthorityResponse::BackupStatus(status)
                 }
                 OpaqueOperation::Backup(_) => return Err(Error::Refused(Outcome::Malformed)),
+                OpaqueOperation::FetchBackup { request, offset } => {
+                    if secret.is_some() {
+                        return Err(Error::Refused(Outcome::Malformed));
+                    }
+                    let principal = request.statement.principal;
+                    let bytes = authority.sealed_backup(request).await?;
+                    if offset as usize >= bytes.len() {
+                        return Err(Error::Refused(Outcome::CasConflict));
+                    }
+                    backup_part(principal, &bytes, rtk_crypto::sha256(&bytes), offset as usize)
+                }
                 OpaqueOperation::Register(request) => {
                     if secret.is_some() {
                         return Err(Error::Refused(Outcome::Malformed));

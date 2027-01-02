@@ -93,6 +93,11 @@ pub struct Validation<'a> {
     pub verify_certificate: &'a dyn Fn(&DeviceCertificate) -> Result<(), Error>,
 }
 impl Validation<'_> {
+    /// OpenMLS checks the lifetime of a KeyPackage at `now` too, and not by the system's clock: a
+    /// member that was away judges an Add by the time it was sequenced (§4.3).
+    pub(crate) fn lifetimes(&self) -> openmls::prelude::LeafNodeLifetimePolicy {
+        openmls::prelude::LeafNodeLifetimePolicy::VerifyAt(self.now.as_millis() / 1000)
+    }
     pub(crate) fn recorded_credential(
         &self,
         credential: &Credential,
@@ -138,10 +143,9 @@ impl Validation<'_> {
     }
 }
 
-/// How long a KeyPackage is valid: the most OpenMLS accepts. Its lifetime does not decide whether
-/// its owner may be added, which the join-consent bound to it does for an hour (§4.3). It decides
-/// how late a member can read the commit that added it: OpenMLS checks it by the clock of
-/// whoever processes that commit, and a member that was away meanwhile still has to follow.
+/// How long a KeyPackage is valid: the most OpenMLS accepts. The join-consent bound to it decides
+/// whether its owner may be added, and that for an hour only (§4.3). Members check both at the time
+/// the commit was sequenced, however late they read it.
 pub const KEY_PACKAGE_LIFETIME: DurationMs = DurationMs::from_days(84);
 
 pub(crate) fn lifetime(now: Timestamp, ttl: DurationMs) -> Result<Lifetime, Error> {
@@ -193,7 +197,11 @@ impl KeyPackage {
             return Err(Error::Malformed);
         };
         let kp = kp
-            .validate(p.crypto(), ProtocolVersion::Mls10)
+            .validate_with_lifetime_policy(
+                p.crypto(),
+                ProtocolVersion::Mls10,
+                validation.lifetimes(),
+            )
             .map_err(|_| Error::Authentication)?;
         Self::checked(kp, p, validation)
     }

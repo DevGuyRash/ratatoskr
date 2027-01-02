@@ -71,7 +71,7 @@ let wire = MlsMessageOut::from(kpb.key_package().clone()).to_bytes()?;
 let kp_ref = kp.hash_ref(crypto)?;                                                 // 32 bytes; the join-consent `key_package_ref`
 ```
 
-- **Pitfall:** `Lifetime::new`/`Default` and every OpenMLS lifetime check use `SystemTime::now()`, not the injected `Clock`. Create lifetimes with `Lifetime::init` from `clock.now()`, and do Ratatoskr's own expiry decision with the injected time. A `ManualClock` cannot drive OpenMLS's checks. Expired input fails with `KeyPackageVerifyError::LifetimeError(Expired{..})` at `validate`; build itself does not check. The default lifetime is 12 weeks, and `mark_as_last_resort()` keeps a KeyPackage from being consumed.
+- **Pitfall:** `Lifetime::new`/`Default` and the plain calls (`validate`, `process_message`, `add_members`, `swap_members`) use `SystemTime::now()`, not the injected `Clock`. Create lifetimes with `Lifetime::init` from `clock.now()`. Since 0.10 the checks take `LeafNodeLifetimePolicy::VerifyAt(seconds)`: `KeyPackageIn::validate_with_lifetime_policy`, `MlsGroup::process_message_with_lifetime_policy` and `commit_builder().leaf_node_lifetime_policy(..)`. `rtk-mls` always passes `Validation::now`, which is the time the broker sequenced an item when a member reads it, so a member that was away for longer than a KeyPackage lasts still follows the Adds it missed. The default lifetime is 12 weeks, and `mark_as_last_resort()` keeps a KeyPackage from being consumed.
 
 ## Add and Welcome (consent-gated)
 
@@ -123,6 +123,6 @@ Every public call returns its own enum, most of them generic over the storage er
 1. **MLS reinitialization** (spec 05 §3.3) has no public API: `ReInitProposal` fields are `pub(crate)` and there is a "TODO #751". Fallback: a profile change creates a new group (new GroupId, new profile), sends Welcomes to the current members, posts a signed link control message in the old group, then retires the old group. Every member can see it, but no resumption-PSK binding is possible.
 2. **Approved hybrid PQ suite:** none exists, so `unsupported-requirement` (above).
 3. **Full RNG injection:** HPKE encapsulation uses OS entropy. Accept it; tier-2 MLS is not in the harness's deterministic domain.
-4. **Clock injection:** KeyPackage and leaf lifetime checks read `SystemTime`.
+4. **Clock injection:** possible since 0.10 with `LeafNodeLifetimePolicy::VerifyAt` (above).
 5. **Credential/AS validation, consent gating, downgrade checks, external-commit refusal:** all ours (OpenMLS treats credentials as opaque).
 6. **Thread use:** OpenMLS runs UpdatePath work on rayon's global pool, not on `ComputePool`. If that needs bounding, cap it once at process start (`RAYON_NUM_THREADS` or `rayon::ThreadPoolBuilder::build_global`).

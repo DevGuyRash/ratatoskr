@@ -1127,6 +1127,7 @@ impl DeviceSet {
         let rotation = &signed.statement;
         if let Some(binding) = &rotation.backup_key
             && (binding.statement.principal != self.principal
+                || binding.statement.code.is_some()
                 || binding.verify(&rotation.new_key).is_err())
         {
             return Err(IdentityError::SignatureInvalid);

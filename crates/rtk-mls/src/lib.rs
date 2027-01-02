@@ -10,8 +10,8 @@
 //! [`VerifiedJoinConsent`] gates the sole Welcome producer, [`Group::add_member`]. On the
 //! receiving side [`Group::join`] rechecks consent before decrypting or consuming a KeyPackage.
 //!
-//! Crypto is adopted RustCrypto/OpenMLS. HPKE encapsulation and upstream lifetime validation
-//! still use OS entropy/time; this tier-2 adapter is outside the deterministic harness domain.
+//! Crypto is adopted RustCrypto/OpenMLS. HPKE encapsulation still uses OS entropy; this tier-2
+//! adapter is outside the deterministic harness domain.
 //! Ratatoskr lifetimes are created and checked with injected [`rtk_types::Timestamp`] values.
 //! This composition has evidence status `unreviewed`; passing tests are not independent review.
 #![forbid(unsafe_code)]

@@ -18,6 +18,8 @@
 //!   on what the daemon hands back.
 //! - [`backup_key`]: the code says what its person's backups are sealed to (§7.9). Whoever makes a
 //!   new code says it for that one as well.
+//! - [`backup_code`]: a recovery key that only signs opens nothing, so its person gets a backup code
+//!   of their own. It opens backups and recovers nothing.
 //! - [`open_backup`]: the code unwraps the key of one backup. That key goes to the machine that
 //!   restores it, so neither the code nor what opens every other backup ever gets there.
 //!
@@ -29,6 +31,7 @@
 
 use crate::{
     Error, Result,
+    authority_backup::AuthorityBackup,
     endpoint::{EndpointRuntime, RemoteBrokerProvision},
     ops::domain,
     recovery_key::Sealed,
@@ -254,8 +257,145 @@ fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
     serde_json::json!({
         "principal": principal,
         "code": written(code).as_str(),
-        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own. It also opens the backups made while it counts. When another code replaces it, make a new backup, and then destroy this code and the old backups together.",
+        "note": "Write down the principal and the code and keep them apart from your devices. Anyone who holds the code can recover as you; type it only into `rtkd recovery` on a device of your own. It also opens the backups made while it counts. When another code replaces it, make a new backup, and then destroy this code and the old backups together. If you lose it, those backups stay closed unless you gave them a passphrase or a passkey as well.",
     })
+}
+
+/// A backup code of its own (§7.9, §4.11). It is kept nowhere: whoever makes one shows it once.
+pub struct NewBackupCode {
+    principal: PrincipalId,
+    code: Zeroizing<[u8; CODE_BYTES]>,
+    made_at: Timestamp,
+}
+
+impl NewBackupCode {
+    pub fn make(principal: PrincipalId) -> Self {
+        Self {
+            principal,
+            code: fresh(),
+            made_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+        }
+    }
+
+    /// What a person writes down.
+    pub fn written(&self) -> Zeroizing<String> {
+        written(&self.code)
+    }
+
+    /// How every backup that it opens names it.
+    pub fn name(&self) -> Result<String> {
+        Ok(backup_key_name(&signer(&self.code)?.backup_key().public_key()))
+    }
+
+    /// What the person has to know of it.
+    pub fn note(&self) -> Result<String> {
+        Ok(format!(
+            "This backup code opens the backups that name it: {}. It opens no others, and it does not recover your identity. Anyone who holds it can read those backups, so keep it apart from your devices. It is not kept anywhere and cannot be shown again. If you lose it, those backups stay closed unless you gave them a passphrase or a passkey as well: get a new code then, and make a new backup.",
+            self.name()?
+        ))
+    }
+
+    /// The `recovery_key` of a code that nothing but this computer vouches for.
+    pub fn recovery_key(&self) -> Result<String> {
+        text(
+            &signer(&self.code)?
+                .bind_backup_code(self.principal, self.made_at, None)
+                .map_err(domain)?,
+        )
+    }
+
+    /// The same, signed by the recovery key in force.
+    fn signed_by(&self, key: &rtk_crypto::SigningKey) -> Result<Signed<BackupKeyBinding>> {
+        Signed::sign(
+            BackupKeyBinding {
+                principal: self.principal,
+                key: signer(&self.code)?.backup_key().public_key(),
+                made_at: Some(self.made_at),
+                code: None,
+            },
+            key,
+        )
+        .map_err(domain)
+    }
+
+    /// The same, granted by an external recovery key.
+    async fn granted_by(&self, role: &RoleSigner) -> Result<Signed<BackupKeyBinding>> {
+        let code = signer(&self.code)?;
+        let grant = code.backup_code_grant(self.principal, self.made_at);
+        let signature = role
+            .agent
+            .detached(rtk_identity::BACKUP_CODE_GRANT, &grant)
+            .await?;
+        code.bind_backup_code(self.principal, self.made_at, Some(signature))
+            .map_err(domain)
+    }
+
+    async fn written_down(&self, input: &mut DeviceInput) -> Result<()> {
+        print(&serde_json::json!({
+            "principal": self.principal,
+            "backup_code": self.written().as_str(),
+            "name": self.name()?,
+            "note": self.note()?,
+        }))?;
+        input
+            .confirmed_by_human(None, |code| {
+                print(&serde_json::json!({
+                    "rendered": "Confirm once you have written down the backup code and its name.",
+                    "code": code,
+                }))
+            })
+            .await
+    }
+}
+
+/// How to get a code where a daemon knows none.
+pub(crate) fn get_a_backup_code(principal: PrincipalId, installed: bool) -> String {
+    match installed {
+        true => format!(
+            "If your recovery key only signs, `rtkd recovery backup-code --principal {principal} --signer FILE` gives you a backup code of its own"
+        ),
+        false => format!("{OFFER}{principal}` gives you a backup code of its own"),
+    }
+}
+const OFFER: &str = "Or `rtkd recovery backup-code --principal ";
+
+/// Whose backup code can be made in place, where a daemon refused a backup with `reason` because it
+/// knows no code.
+pub fn backup_code_offered(reason: &str) -> Option<PrincipalId> {
+    let (_, rest) = reason.split_once(OFFER)?;
+    rest.split_once('`')?.0.parse().ok()
+}
+
+/// Give a person a backup code of their own. The recovery key that `provider` selects signs for it.
+/// Without one only the computer that is given its `recovery_key` takes it, and no installed service
+/// does.
+pub async fn backup_code(principal: PrincipalId, provider: Option<&Path>) -> Result<()> {
+    let held = Held::of(None, provider)?;
+    if let Held::Role(role) = &held {
+        role.belongs_to(principal)?;
+    }
+    let mut input = DeviceInput::stdin();
+    let code = NewBackupCode::make(principal);
+    code.written_down(&mut input).await?;
+    let (recovery_key, taken) = match &held {
+        Held::Hardware(key) => (text(&code.signed_by(key)?)?, "Your recovery key signed for this code."),
+        Held::Role(role) => (text(&code.granted_by(role).await?)?, "Your external recovery key signed for this code."),
+        Held::Typed | Held::Opened(..) => (
+            code.recovery_key()?,
+            "No recovery key signed for this code, so an installed service does not take it. If you have a recovery key, use `--signer`.",
+        ),
+    };
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "a person wrote down a new backup code",
+        principal
+    );
+    print(&serde_json::json!({
+        "recovery_key": recovery_key,
+        "name": code.name()?,
+        "note": format!("{taken} Give `recovery_key` once to `rtk backup create --recovery-key` on each of your computers. Backups made from then on name this code. Keep the earlier one for earlier backups."),
+    }))
 }
 
 /// The same for the code a device of the person holds.
@@ -472,13 +612,15 @@ fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_
     Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "This public key opens nothing. A system install learns it during device admission, and code changes carry it automatically. Where it is missing, give `recovery_key` once to `rtk backup create --recovery-key`.",
+        "note": "This public key opens nothing. Your recovery code opens the backups that name it. A system install learns it during device admission, and code changes carry it automatically. Where it is missing, give `recovery_key` once to `rtk backup create --recovery-key`.",
     }))
 }
 
 /// A backup as it was carried here: of an endpoint, or of a custodian's keys and secrets.
 enum Carried {
     Endpoint(Box<rtk_sdk::BackupEnvelope>),
+    /// What `rtk backup fetch` got from the authority.
+    Authority(Vec<u8>),
     Custody(Box<rtk_proto::CustodyBackup>),
 }
 
@@ -497,6 +639,9 @@ fn carried_backup(path: &Path) -> Result<Carried> {
     if bytes.len() as u64 > MAX_BACKUP {
         return Err(Error::malformed(what));
     }
+    if AuthorityBackup::parse(&bytes)?.is_some() {
+        return Ok(Carried::Authority(bytes));
+    }
     match crate::ops::parse_backup(&bytes) {
         Ok(envelope) => Ok(Carried::Endpoint(Box::new(envelope))),
         Err(_) => {
@@ -509,8 +654,19 @@ fn carried_backup(path: &Path) -> Result<Carried> {
 pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
     match carried_backup(path)? {
         Carried::Custody(backup) => Ok(*backup),
-        Carried::Endpoint(_) => Err(Error::malformed("expected custody backup")),
+        Carried::Endpoint(_) | Carried::Authority(_) => {
+            Err(Error::malformed("expected custody backup"))
+        }
     }
+}
+
+/// Which code a person looks for to open a backup that names `key`.
+pub(crate) fn code_of_backup(key: &X25519Public, backup_code: bool) -> String {
+    format!(
+        "the {} named {}",
+        if backup_code { "backup code" } else { "recovery code" },
+        backup_key_name(key)
+    )
 }
 
 /// Unwrap the key of the backup at `backup` with the code the person types, into the new file
@@ -518,21 +674,43 @@ pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
 pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     use std::io::Write;
     let carried = carried_backup(backup)?;
-    let holds = match &carried {
-        Carried::Endpoint(envelope) => format!(
-            "This backup of your contacts and settings, and of the messages you put in, is readable until {}.",
-            envelope.expires().rfc3339()
+    let (holds, code) = match &carried {
+        Carried::Endpoint(envelope) => {
+            let Some(key) = envelope.plan.recovery else {
+                return Err(Error::refused(
+                    Outcome::DecryptFailed,
+                    "no code opens this backup: it was made with a passphrase or a passkey alone. Restore it with that, and then make a new backup",
+                ));
+            };
+            (
+                format!(
+                    "This backup of your contacts and settings, and of the messages you put in, is readable until {}.",
+                    envelope.expires().rfc3339()
+                ),
+                code_of_backup(&key, envelope.backup_code),
+            )
+        }
+        Carried::Authority(bytes) => {
+            let (key, backup_code) = authority_copy(bytes)?.opened_by();
+            (
+                "This backup of your contacts and settings, and of the messages you put in, comes from your organization's authority.".to_owned(),
+                code_of_backup(&key, backup_code),
+            )
+        }
+        Carried::Custody(custody) => (
+            "This backup holds a custodian's keys and secrets. Whoever gets its key can read them all.".to_owned(),
+            format!("the code named {}", backup_key_name(&custody.recovery_key)),
         ),
-        Carried::Custody(_) => "This backup holds a custodian's keys and secrets. Whoever gets its key can read them all.".to_owned(),
     };
     let mut input = DeviceInput::stdin();
     print(&serde_json::json!({
-        "rendered": format!("{holds} Type the recovery code that was in force when it was made."),
+        "rendered": format!("{holds} Type {code}. Your paper or `rtkd recovery backup-key` tells the name of a code."),
     }))?;
     let code = typed_code(&mut input).await?;
     let recovery = signer(&code)?.backup_key();
     let key = match &carried {
         Carried::Endpoint(envelope) => envelope.unwrap_key(&recovery).map_err(domain),
+        Carried::Authority(bytes) => both_keys(bytes, &recovery),
         Carried::Custody(custody) => rtk_custodian::backup::unwrap_key(custody, &recovery)
             .map(|seed| Zeroizing::new(seed.to_vec()))
             .map_err(domain),
@@ -540,7 +718,7 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     .map_err(|error| match error.outcome() {
         Outcome::DecryptFailed => Error::refused(
             Outcome::DecryptFailed,
-            "this code does not open the backup: it was made under another code, or with a passphrase alone",
+            "this code does not open the backup: look for the one it names",
         ),
         _ => error,
     })?;
@@ -551,6 +729,23 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
         "key_file": key_file.to_string_lossy(),
         "note": "It opens only this backup. For installed custody give it privately to the administrator for `rtkd recovery restore-custody --service SERVICE --backup FILE --key-file KEY`. Keep it away from agents. For user custody use `rtk secret restore --key-file`, for an endpoint use `rtk backup restore --key-file`. Delete the key afterwards.",
     }))
+}
+
+fn authority_copy(bytes: &[u8]) -> Result<AuthorityBackup<'_>> {
+    AuthorityBackup::parse(bytes)?.ok_or_else(|| Error::malformed("backup from the authority"))
+}
+
+/// The key of the authority's copy, and that of the backup in it.
+fn both_keys(bytes: &[u8], recovery: &X25519Secret) -> Result<Zeroizing<Vec<u8>>> {
+    let copy = authority_copy(bytes)?;
+    let mut keys = copy.key_by(recovery)?;
+    let envelope = crate::ops::parse_backup(&copy.open(&keys)?)?;
+    let inner = envelope.unwrap_key(recovery).map_err(domain)?;
+    // In one allocation, so that no copy stays behind.
+    let mut both = Zeroizing::new(Vec::with_capacity(keys.len() + inner.len()));
+    both.append(&mut keys);
+    both.extend_from_slice(&inner);
+    Ok(both)
 }
 
 /// Give only the key of this backup to the installed custodian (§7.9, §17.5).
@@ -617,6 +812,15 @@ pub(crate) async fn typed_code(input: &mut DeviceInput) -> Result<Zeroizing<[u8;
 struct RoleSigner {
     agent: crate::external_signing::Agent,
     grant: rtk_api::dto::KeyBindRequest,
+}
+
+impl RoleSigner {
+    fn belongs_to(&self, principal: PrincipalId) -> Result<()> {
+        if self.grant.statement.decode().map_err(domain)?.statement.principal != principal {
+            return Err(Error::denied("recovery role belongs to another principal"));
+        }
+        Ok(())
+    }
 }
 
 enum CurrentSigner {
@@ -733,17 +937,7 @@ impl Held {
     ) -> Result<CurrentSigner> {
         match self {
             Self::Role(role) => {
-                if role
-                    .grant
-                    .statement
-                    .decode()
-                    .map_err(domain)?
-                    .statement
-                    .principal
-                    != principal
-                {
-                    return Err(Error::denied("recovery role belongs to another principal"));
-                }
+                role.belongs_to(principal)?;
                 crate::org_root::confirmed(
                     input,
                     format!("{rendered} Sign this recovery action with the selected external key."),
@@ -917,25 +1111,20 @@ pub async fn change(
         if new_key == request.signer {
             return Err(Error::denied("select a fresh recovery key"));
         }
-        crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key cannot open your backups. Keep the previous code until you have a new backup protected by a passphrase.",request.principal,fingerprint(&new_key))).await?;
+        crate::org_root::confirmed(&mut input,format!("Replace the only recovery signer of {} with {}. Losing access to the provider loses recovery. This key only signs, so a backup code of its own opens your backups from now on: it is shown next. Keep the previous code for the backups made with it.",request.principal,fingerprint(&new_key))).await?;
+        let code = NewBackupCode::make(request.principal);
+        code.written_down(&mut input).await?;
+        // This also exercises the exact selected private key before the current code is used up.
+        let backup_key = code.signed_by(&next)?;
         let rotation = RecoveryKeyRotation {
             role: None,
             controllers: None,
             principal: request.principal,
             new_key,
-            backup_key: None,
+            backup_key: Some(Box::new(backup_key.clone())),
             old_key: Some(request.signer),
             rotated_at: dated(request.not_before)?,
         };
-        // Exercise the exact selected private key before consuming the current code.
-        next.sign(
-            rtk_crypto::StatementClass::new(
-                "ratatoskr.recovery.accept-hardware/1",
-                rtk_crypto::KeyClass::RecoverySigner,
-            ),
-            &rotation,
-        )
-        .map_err(domain)?;
         let signed = Signed {
             signature: old.sign(&rotation)?,
             statement: rotation,
@@ -946,7 +1135,9 @@ pub async fn change(
             "verified the selected recovery key and prepared its rotation for the existing device",
             principal = request.principal
         );
-        return print(&serde_json::json!({"handover":text(&signed)?}));
+        return print(
+            &serde_json::json!({ "handover": text(&signed)?, "recovery_key": text(&backup_key)? }),
+        );
     }
     let next = fresh();
     let backup_key = signer(&next)?

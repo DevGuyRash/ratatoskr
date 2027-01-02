@@ -1,10 +1,10 @@
 //! A group outlives the KeyPackages its members joined with (PRD §4.3, RFC 9420 §7.3): members
 //! that never committed keep the leaf they joined with, and a member that was away reads the
-//! commits of that time when it comes back. OpenMLS reads the system clock for those lifetimes,
-//! so these groups live in the past and are used now.
+//! commits of that time when it comes back. These groups live in the past by the system's clock and
+//! are used now.
 mod common;
 use common::*;
-use rtk_mls::{Group, GroupPolicy, KEY_PACKAGE_LIFETIME, KeyPackage, Provider};
+use rtk_mls::{Group, GroupPolicy, KEY_PACKAGE_LIFETIME, KeyPackage, Provider, Validation};
 use rtk_types::{DurationMs, Timestamp};
 
 fn ago(now: Timestamp, by: DurationMs) -> Timestamp {
@@ -36,17 +36,18 @@ fn a_newcomer_joins_a_group_with_a_member_whose_key_package_has_lapsed_since() {
 }
 
 #[test]
-fn a_member_that_was_away_for_weeks_follows_the_commits_it_missed() {
+fn a_member_that_was_away_for_months_follows_the_commits_it_missed() {
     let mut w = World::new();
     let now = w.now;
-    w.now = ago(now, DurationMs::from_days(60));
+    w.now = ago(now, KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)));
     let mut alice = w.device(1);
     let mut bob = w.device(2);
     let mut carol = w.device(3);
     let group = alice.create(&w, space(), GroupPolicy::default());
     invite(&w, group, &mut alice, &mut bob);
     let (commit, header, consent) = invite(&w, group, &mut alice, &mut carol);
-    // Bob was off. The commit is checked at the time it was sequenced, and read two months later.
+    // Bob was off. The commit is checked at the time it was sequenced, and read when the
+    // KeyPackage it adds has long lapsed.
     let summary = bob.process_commit(&w, group, &commit, &header, &[consent]);
     assert_eq!(summary.adds.len(), 1);
     w.now = now;
@@ -55,6 +56,42 @@ fn a_member_that_was_away_for_weeks_follows_the_commits_it_missed() {
         *bob.decrypt(&w, group, &header, &message).plaintext,
         b"welcome back"[..]
     );
+}
+
+#[test]
+fn a_key_package_that_had_lapsed_when_it_was_added_is_refused_however_late_it_is_read() {
+    let mut w = World::new();
+    let now = w.now;
+    let made = ago(now, KEY_PACKAGE_LIFETIME.saturating_add(DurationMs::from_days(30)));
+    w.now = made;
+    let mut alice = w.device(1);
+    let mut bob = w.device(2);
+    let mut carol = w.device(3);
+    let group = alice.create(&w, space(), GroupPolicy::default());
+    invite(&w, group, &mut alice, &mut bob);
+    let package = carol.key_package(&w);
+    let header = alice.header(space());
+    let tx = alice.store.transaction();
+    let p = Provider::new(&w.crypto, &mut alice.rng, &tx);
+    // Alice pretends that it is still the day the KeyPackage was made.
+    let commit = group
+        .add_against_the_lock(&p, &alice.signer, &header, &package, &w.validation())
+        .unwrap();
+    drop(tx);
+    for (sequenced, follows) in [
+        (made.saturating_add(KEY_PACKAGE_LIFETIME), false),
+        (now, false),
+        (made, true),
+    ] {
+        let tx = bob.store.transaction();
+        let p = Provider::new(&w.crypto, &mut bob.rng, &tx);
+        let v = Validation {
+            now: sequenced,
+            ..w.validation()
+        };
+        let read = group.process(&p, &commit, &header, &v);
+        assert_eq!(read.is_ok(), follows);
+    }
 }
 
 #[test]

@@ -122,6 +122,7 @@ pub(crate) struct Deposit {
 }
 
 mod adapter;
+mod backup_code;
 pub mod command;
 mod computer;
 mod connect;

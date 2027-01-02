@@ -181,8 +181,8 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
     // What the used code said has ended, and nobody has objected to the new one yet.
     assert_eq!(recipient().await, BackupRecipient::Unknown);
     let old = code.bind_backup_key(principal).unwrap();
-    assert!(alice.endpoint.bind_backup_key(old).await.is_err());
-    alice.endpoint.bind_backup_key(named.clone()).await.unwrap();
+    assert!(alice.endpoint.bind_backup_key(old, false).await.is_err());
+    alice.endpoint.bind_backup_key(named.clone(), false).await.unwrap();
 
     let signer = rtk_crypto::KeyStore::signing_key(&*alice.keystore, rtk_sdk::DEVICE_KEY)
         .unwrap()
@@ -204,7 +204,7 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
         assert_eq!(state.contested_recovery().is_some(), contested);
         assert_eq!(state.void_codes.is_empty(), contested);
         assert_eq!(recipient().await, BackupRecipient::Unknown);
-        let refused = alice.endpoint.bind_backup_key(named.clone()).await;
+        let refused = alice.endpoint.bind_backup_key(named.clone(), false).await;
         assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
     }
 }
