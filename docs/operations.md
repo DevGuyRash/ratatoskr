@@ -166,6 +166,24 @@ Once you have a `credential`, delete the invitation and run `rtk daemon run`. Le
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
+### Start an agent under the installed launcher
+
+On a Linux or FreeBSD system install an administrator can arrange for a wake to start an agent without a logged-in operator. The agent loses access to the operator’s session, home directory and environment. Its only persistent writable directory is the workspace and its only network route is the gate. The Linux keeper builds the namespace sandbox. FreeBSD uses the installation’s launcher service to create a VNET jail.
+
+1. Choose an installed program and a separate directory for each agent. For the example below, create `/srv/agents` owned by root with mode `0755` and `/srv/agents/bob` owned by `rtk-endpoint` with mode `0700`. Keep the workspace outside Ratatoskr state, sockets, configuration and installation files. On Linux use `systemctl edit rtkd-run.service` to add `ReadWritePaths=/srv/agents/bob` under `[Service]` so the service can write there. Make the installed `rtk` available under `/usr/local/bin` or `/usr/bin` if the agent calls it.
+2. As administrator write `/etc/ratatoskr/agents-endpoint.toml` with owner root and mode `0644`. Only root may write the file and its parent directories. Use an absolute program path. On FreeBSD it must exist inside the jail. Use the agent name from enrollment or its quoted principal ID, or use `[agent]` for the service’s own agent.
+
+   ```toml
+   [agents.bob]
+   command = ["/usr/local/bin/worker", "--batch"]
+   workspace = "/srv/agents/bob"
+   ```
+
+3. As operator remove this agent from your session’s `agents.toml`. Keep just the wake settings for it in the endpoint configuration, for example `wake_tier = "D"` and `wake = "normal"` under `[agents.bob]`. Do not set a command, workspace, terminal, file drop, environment forwarding or `confined = false` there. Restart the endpoint service after changing the lists.
+4. Check `rtk --service endpoint adapter status` and send a wake. A connected starter checks the operator’s private list. If both lists name the agent, clear the duplicate and let the starter check again. A failed confinement leaves the wake waiting and the reason in status. The service never sends that launch to the operator’s session.
+
+The keeper releases the briefing and the single-run credential only after checking confinement. The latest run in status and the class other members see can differ. Each agent device needs fresh evidence after restart. A disconnected container, an unobserved launch, changed agent configuration or an independent client using that agent’s credential can withdraw X2 at the next publication. After independent use, stop the outside client and restart the service before the next confined run.
+
 ### Before sending to a wider audience
 
 Use `rtk security growth SPACE` to inspect new members, devices and declared destinations. In a space set to notify, the first send reports the changes with `policy-denied`. Read the warning before retrying the same request. A team starts with a hold for both membership and destinations. With a hold you get `ceremony-required` and a proposal to confirm on a separate device. A later change requires a new confirmation. Queued content waits too.
