@@ -3667,7 +3667,9 @@ async fn conversations_crossed_proposals_respect_new() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     let _serial = FAILPOINTS.lock().await;
-    let clock = running(DurationMs::default());
+    // A minute passes below. OpenMLS reads the system's clock, and a KeyPackage dated ahead of that
+    // one isn't valid yet.
+    let clock = running(DurationMs::from_mins(2));
     let mut team = Team::new_on(clock.clone(), 18031, 2).await;
     team.space = team.propose(ALICE, BOB, false).await;
     team.pass(ALICE).await.unwrap();
