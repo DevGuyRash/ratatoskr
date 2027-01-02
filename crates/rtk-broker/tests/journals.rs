@@ -609,6 +609,11 @@ async fn older_layout(env: Env) {
 
     let path = write_config(&env, &env.path("broker"), "");
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let future = format!("format_version = 2\n{original}");
+    let error = rtk_broker::BrokerConfig::parse(&future).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert!(error.to_string().contains("newer version"));
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     broker.shutdown().await;
     let destination = env.path("replacement");

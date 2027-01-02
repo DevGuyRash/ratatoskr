@@ -56,6 +56,8 @@ pub struct ArchivedCiphertext {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchivePackage {
+    /// Covered by the issuer's signature.
+    pub format: rtk_codec::FormatV1,
     pub plan: ArchivePlan,
     pub epoch: u64,
     pub issuer: DeviceId,
@@ -665,6 +667,7 @@ fn package(
     )?;
     Ok(Signed::sign(
         ArchivePackage {
+            format: rtk_codec::FormatV1,
             plan,
             epoch,
             issuer: ctx.inner.device,

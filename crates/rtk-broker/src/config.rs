@@ -21,6 +21,9 @@ pub const MAX_PARTNER_LIST: usize = 1024 * 1024;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Unnumbered operator files use the original grammar.
+    #[serde(default)]
+    pub format_version: Option<u32>,
     /// Operator limits for the broker's outgoing webhooks.
     #[serde(default)]
     pub webhooks: WebhookConfig,
@@ -133,6 +136,11 @@ impl BrokerConfig {
     }
 
     fn validate(&self) -> BrokerResult<()> {
+        match self.format_version {
+            None | Some(1) => {}
+            Some(0) => return Err(BrokerError::Config("invalid configuration format".into())),
+            Some(_) => return Err(rtk_store::StoreError::Newer("This broker configuration".into()).into()),
+        }
         self.limits.validate()?;
         self.security_bounds()?;
         if self

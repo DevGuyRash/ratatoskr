@@ -235,6 +235,13 @@ async fn backups<P, J>(
     };
     assert_eq!(recovered, response);
     let envelope: BackupEnvelope = rtk_codec::from_slice(&response.body).unwrap();
+    // A different revision must be refused before any key or ciphertext is used.
+    let mut newer = response.body.clone();
+    let tag = b"\x06format\x01";
+    let at = newer.windows(tag.len()).position(|w| w == tag).unwrap();
+    newer[at + tag.len() - 1] = 2;
+    let error = rtk_codec::from_slice::<BackupEnvelope>(&newer).unwrap_err();
+    assert!(error.is_from_newer());
     // PRD P8: an oversized unexpired input is malformed, with no claim that it burned.
     let mut oversized = envelope.clone();
     oversized.ciphertext.resize(16 * 1024 * 1024 + 1, 0);
@@ -495,7 +502,7 @@ fn rewritten(
 ) -> BackupEnvelope {
     use rtk_crypto::AeadNonce;
     const INFO: &[u8] = b"ratatoskr.endpoint-backup";
-    let bound = rtk_codec::to_vec(&genuine.plan).unwrap();
+    let bound = rtk_codec::to_vec(&(1_u32, &genuine.plan)).unwrap();
     let key = rtk_crypto::hpke_open(
         recovery,
         INFO,
