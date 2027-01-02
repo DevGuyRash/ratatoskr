@@ -63,7 +63,7 @@ pub(super) async fn ask_controllers(
         }
         Body::Veto { change } => (
             rtk_sdk::proposal_id(&change),
-            "Any device of the principal vetoes a change: run `rtk controller object` there with this proposal.",
+            crate::appeal::STATEMENT_OBJECTION,
         ),
         body => {
             if let Some(elsewhere) = crate::second_device::decided_elsewhere(&body) {

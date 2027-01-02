@@ -1264,9 +1264,7 @@ pub(crate) fn decided_elsewhere(body: &ControllerStatementBody) -> Option<&'stat
         ControllerStatementBody::Approval { .. } => Some(
             "approve on the proposal that `rtk approval decide` names: give it to `rtkd device sign`",
         ),
-        ControllerStatementBody::Veto { .. } => {
-            Some("any device of the principal vetoes a change: use `rtk controller object`")
-        }
+        ControllerStatementBody::Veto { .. } => Some(crate::appeal::STATEMENT_OBJECTION),
         ControllerStatementBody::Reveal { .. } | ControllerStatementBody::RevealAllow { .. } => {
             Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
         }

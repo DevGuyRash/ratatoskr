@@ -4349,6 +4349,15 @@ async fn only_the_identity_authority_vetoes_a_one_key_sets_change() {
         .await,
         Outcome::DurablyQueued,
     );
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    let notice = status
+        .expiring
+        .iter()
+        .find(|item| item.what == ExpiringThing::StatementObjection && item.principal == principal)
+        .unwrap();
+    assert!(notice.remedy.contains("only the identity authority"));
+    assert!(notice.remedy.contains(&pending.to_string()));
+    assert!(!notice.remedy.contains("controller object"));
     reported(
         a.call::<ops::IdentityVeto>(&IdentityVetoRequest {
             proposal: pending,
