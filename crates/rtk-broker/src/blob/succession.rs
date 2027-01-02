@@ -348,6 +348,8 @@ async fn accepted(
     Ok(files)
 }
 
+/// `former` is the key that the caller found the former server to have. It is a later one than the
+/// lease names where that server was lost right after it replaced its key.
 /// `None` once the submission key it was sealed to has retired. Nobody can
 /// read it any more, so its files are lost. Anything altered stays refused.
 async fn open_state(
@@ -360,8 +362,7 @@ async fn open_state(
 ) -> BrokerResult<Option<Sealed>> {
     let transfer = signed.verify(former)?;
     let key = transfer.recipient;
-    if BrokerId::from_key(former) != appointment.former.holder
-        || transfer.appointment != appointment
+    if transfer.appointment != appointment
         || key.space != appointment.space
         || key.generation != appointment.successor.generation
         || key.broker != appointment.successor.holder
