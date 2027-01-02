@@ -2962,6 +2962,7 @@ fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], mut claim: ReadClaims) -> Result<bool>
     let tx = ctx.tx;
     let message = claim.target();
     tx.delete(VIEW_PARTS, key)?;
+    crate::attachment::clear_cache(tx, message)?;
     tx.put(kind::CLAIM, key, &claim)?;
     // Only the live attempt could use the last view. Retire it in the same
     // transaction as the warning, even if the inbox entry was coalesced away.

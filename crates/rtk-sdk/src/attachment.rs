@@ -1267,7 +1267,9 @@ impl BlobTransport for crate::BrokerClient {
     async fn get_for(&self, message: MessageRef, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
         let space = message.space;
         // Text and files are one view, and opening a file first starts it too (§8.4).
-        if self.endpoint.needs_file_claim(message).await? {
+        // A range starts by authenticating the whole ciphertext. Recheck the
+        // existing attempt then, so an overtaken reader can start over later.
+        if index == 0 || self.endpoint.needs_file_claim(message).await? {
             self.claim_view(message).await?;
         }
         let held = self

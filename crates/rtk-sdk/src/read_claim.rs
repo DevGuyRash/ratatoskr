@@ -289,10 +289,33 @@ impl crate::BrokerClient {
         };
         // A bare refusal is not evidence of a consumed view. Global burns
         // are authenticated separately through the burn feed.
-        if !confirming && error.outcome() == Outcome::CasConflict {
+        if error.outcome() == Outcome::CasConflict {
             self.endpoint
-                .run_changed(move |ctx| ctx.tx.delete(INTENT, &seq_key(message.space, message.seq)))
+                .run_changed(move |ctx| {
+                    let key = seq_key(message.space, message.seq);
+                    // A late answer must never cancel a newer local attempt.
+                    if ctx.tx.get::<Signed<Receipt>>(INTENT, &key)?.as_ref() == Some(&asked) {
+                        ctx.tx.delete(INTENT, &key)?;
+                        ctx.tx.delete(GRANT, &key)?;
+                    }
+                    if confirming
+                        && let Some(views) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)?
+                        && views.views().last() == Some(&asked)
+                    {
+                        crate::dispatch::view_unconfirmed(ctx, message)?;
+                    }
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Delivery,
+                        "the sequencer no longer grants this attempt",
+                        outcome = Outcome::CasConflict
+                    );
+                    Ok(())
+                })
                 .await?;
+            if confirming {
+                return Err(Outcome::ViewConsumedUnconfirmed.into());
+            }
         }
         Err(error)
     }

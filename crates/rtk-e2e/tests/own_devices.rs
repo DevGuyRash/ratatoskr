@@ -203,6 +203,7 @@ per_ms = 60000
     for (key, trigger) in [
         (2, json!("view-once")),
         (3, json!({"after-n-reads":{"n":2}})),
+        (4, json!({"after-n-reads":{"n":3}})),
     ] {
         let data = data_encoding::BASE64.encode(b"one file");
         let sent = completes(
@@ -246,6 +247,15 @@ per_ms = 60000
         };
         assert_eq!(done(winner, &text).await["text"], "file first");
         let refused = reply(loser, &text).await;
+        if key == 4 {
+            // The second view overtook Bob's first. Confirming his old
+            // receipt must not spend the third view or keep its file offset.
+            assert_eq!(refused["outcome"], "view-consumed-unconfirmed", "{refused}");
+            assert_eq!(done(&bob, &file).await["data"], data);
+            assert_eq!(done(&bob, &text).await["text"], "file first");
+            assert_eq!(reply(&laptop, &file).await["outcome"], "target-burned");
+            continue;
+        }
         assert_eq!(refused["outcome"], "target-burned", "{refused}");
         assert_eq!(
             reply(winner, &text).await["outcome"],
