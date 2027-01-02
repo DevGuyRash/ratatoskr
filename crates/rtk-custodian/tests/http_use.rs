@@ -5248,11 +5248,17 @@ async fn charged_by_a_probe(
     destination: Destination,
     now: rtk_types::Timestamp,
 ) -> f64 {
+    // A cell that holds a projection is charged for what it chooses too. Here it has no choice.
+    let mut probing = predicate(destination);
+    probing.parameters = BTreeMap::from([(
+        "prefix".to_owned(),
+        ParameterRule::Enumeration(["a".to_owned()].into()),
+    )]);
     let probe = policy(
         creator,
         custodian.identity().custodian_key,
         SecretKind::Token,
-        vec![predicate(destination)],
+        vec![probing],
         None,
         now,
     );
@@ -6033,7 +6039,6 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     let name = "bound:acme-http:create_order";
     for call in [
         judged.with(|a| a.executor = 3),
-        judged.with(|a| a.class = EffectClass::E2),
         judged.with(|a| a.request = RequestId::from_bytes(random16())),
         judged.with(|a| {
             a.args = rtk_codec::to_vec(&(judged.policy.handle, name, order(2))).unwrap();
@@ -6048,6 +6053,9 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     ] {
         judged.refused(call, Outcome::PolicyDenied).await;
     }
+    // An attempt of a weaker class is not the one that an E3 use has to have in the journal.
+    let weaker = judged.with(|a| a.class = EffectClass::E2);
+    judged.refused(weaker, Outcome::JournalUnavailable).await;
     // Another operation that uses a secret says in its arguments nothing of the use. Its attempt
     // commits to the use all the same, and holds for no other.
     let shorten = |attempt: &mut Attempt| {
@@ -6167,7 +6175,7 @@ async fn a_gate_that_hides_a_stop_or_swaps_the_grants_gets_no_use() {
             .await;
     }
     // Grants that a former member signed, and that nobody here read while they were one.
-    let mut former = SignedSpace::default();
+    let mut former = stopped.clone();
     former.grants.users.remove(&principal(9));
     former.members.remove(&device_of(OPERATOR));
     judged.read(&former).await;
