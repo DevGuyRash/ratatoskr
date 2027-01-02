@@ -647,7 +647,10 @@ async fn subscriptions(env: Env) {
     let worker_id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
     let mut worker = Client::connect(broker.addr, &env.ca, &worker_id).await;
-    let (space, _) = space_with(&mut owner, &mut [&mut worker]).await;
+    let sibling_id = env.org.device_of(worker_id.principal);
+    let mut sibling = Client::connect(broker.addr, &env.ca, &sibling_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut worker, &mut sibling]).await;
+    sibling.close().await;
     let subscription = |follow| Spec {
         kind: Kind::Control,
         claim: Some((StateChange::Subscription(follow), Generation(0))),
@@ -657,9 +660,25 @@ async fn subscriptions(env: Env) {
         &send(&mut worker, space, &subscription(false), b"leave").await,
     )
     .unwrap();
+    let queued = async |accepted: &SendAccepted| {
+        env.query_count(
+            Db::Primary,
+            "SELECT count(*) FROM queue_pointers WHERE space_id=$1 AND seq=$2 AND recipient=$3",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(accepted.annotation.statement.seq.0.try_into().unwrap()),
+                SqlParam::Bytes(sibling_id.device.as_bytes().to_vec()),
+            ],
+        )
+        .await
+    };
+    let own: SendAccepted =
+        open_or_refusal(&send(&mut worker, space, &Spec::text(), b"mine").await).unwrap();
+    assert_eq!(queued(&own).await, 1);
     let earlier = Spec::request(EffectClass::E3).wake(WakeLevel::Normal, [worker_id.principal]);
     let accepted: SendAccepted =
         open_or_refusal(&send(&mut owner, space, &earlier, b"work").await).unwrap();
+    assert_eq!(queued(&accepted).await, 0);
     assert_eq!(
         accepted.wake,
         Some(Outcome::WakeDenied {

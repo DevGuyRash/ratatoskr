@@ -400,12 +400,28 @@ impl Prepared {
             );
         }
         if !absent.is_empty() && header.kind != Kind::Control {
+            // Queue an author's own history for their other devices. Posting
+            // changes neither their subscription nor eligibility for wakes or claims.
+            let author = self
+                .roster
+                .members
+                .get(&sender)
+                .ok_or_else(BrokerError::not_found)?
+                .principal;
             self.recipients.retain(|device| {
-                self.roster
-                    .members
-                    .get(device)
-                    .is_some_and(|entry| !absent.contains(&entry.principal))
+                self.roster.members.get(device).is_some_and(|entry| {
+                    entry.principal == author || !absent.contains(&entry.principal)
+                })
             });
+            if absent.contains(&author) {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Delivery,
+                    "kept the author's other devices in the queue for their own post",
+                    space = header.space,
+                    thread = header.thread
+                );
+            }
             self.audience = encode(&crate::acknowledgment::principals(
                 &self.roster,
                 &self.recipients,
