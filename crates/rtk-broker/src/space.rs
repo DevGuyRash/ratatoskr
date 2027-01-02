@@ -92,6 +92,7 @@ pub(crate) enum Command {
     Observe {
         at: Timestamp,
         custody: Option<(Reader, Seq)>,
+        witnessed: Option<Seq>,
         reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
@@ -573,6 +574,7 @@ pub(crate) async fn observe<P, J>(
     space: SpaceId,
     at: Timestamp,
     custody: Option<(Reader, Seq)>,
+    witnessed: Option<Seq>,
 ) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -580,7 +582,12 @@ where
 {
     let (reply, response) = oneshot::channel();
     handle(shared, space).submit(
-        Command::Observe { at, custody, reply },
+        Command::Observe {
+            at,
+            custody,
+            witnessed,
+            reply,
+        },
         DurationMs::from_millis(shared.limits.retry_after_ms),
     )?;
     response
@@ -1838,11 +1845,28 @@ where
         &mut self,
         at: Timestamp,
         custody: Option<(Reader, Seq)>,
+        witnessed: Option<Seq>,
     ) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
         self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
+        // The same fence orders this proof and new accepts. A signature
+        // proves a lower bound only. Never assign a new item to a lost slot.
+        if let Some(through) = witnessed
+            && state.gap.is_none()
+            && through >= state.next_seq
+        {
+            state.gap = Some(state.next_seq);
+            rtk_env::log::note!(
+                Change,
+                rtk_env::log::Step::Journal,
+                "proof of lost positions closed this space until a newer backup accounts for them",
+                space = self.space,
+                first = state.next_seq,
+                through
+            );
+        }
         // Membership may have changed since the journal reader checked it.
         // Never disclose a later roster to a former member or rotated key.
         let provide = if let Some((((principal, device), key), _)) = custody {
@@ -2197,8 +2221,13 @@ where
             return;
         }
         match command {
-            Command::Observe { at, custody, reply } => {
-                let result = self.observe(at, custody).await;
+            Command::Observe {
+                at,
+                custody,
+                witnessed,
+                reply,
+            } => {
+                let result = self.observe(at, custody, witnessed).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::RetentionTick => self.maintain_retention().await,

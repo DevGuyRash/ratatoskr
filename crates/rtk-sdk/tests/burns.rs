@@ -966,6 +966,7 @@ async fn never_held_quote_burn(native: Option<bool>) {
                 space,
                 Ok(rtk_broker::burn_feed::Page {
                     query: rtk_broker::burn_feed::Query {
+                        witnessed: None,
                         space,
                         after: 0,
                         nonce: [0; 32],

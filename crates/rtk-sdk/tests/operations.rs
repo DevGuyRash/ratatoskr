@@ -757,6 +757,7 @@ async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to
         p.space,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space: p.space,
                 after: 0,
                 nonce: [0; 32],

@@ -1389,6 +1389,7 @@ async fn ask<Q: rtk_proto::Statement>(client: &mut Client, op: &str, query: Q) -
 
 fn all_deletions(space: SpaceId) -> rtk_broker::burn_feed::Query {
     rtk_broker::burn_feed::Query {
+        witnessed: None,
         space,
         after: 0,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
