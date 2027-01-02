@@ -549,6 +549,53 @@ fn claims_require_their_own_measurement_drill_and_reflection_review() {
     }
 }
 
+/// PRD §23.2 and §23.5 together. The reflection exercise earns an adapter its status; the
+/// canonical scenario and the review of its definition of done stand beside it, and a failed one
+/// of any kind still counts.
+#[test]
+fn an_adapter_keeps_its_reflection_evidence_beside_its_other_runs() {
+    let id: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+    let run = |case: &str, kind, outcome| {
+        artifact(
+            "test",
+            case,
+            ResultTarget::Capability(id.clone()),
+            kind,
+            outcome,
+        )
+    };
+    let review = |scope: &str| EvidenceKind::IndependentReview {
+        reviewer: "external".into(),
+        scope: scope.into(),
+        usability_record: None,
+    };
+    let meets = |records| {
+        EvidenceManifest::from_results([1; 32], "test", records)
+            .unwrap()
+            .capabilities[&id]
+            .meets_requirement()
+    };
+    use RunOutcome::{Failed, Passed};
+    let beside = |outcome| {
+        vec![
+            run("canonical scenario", EvidenceKind::Rehearsal, outcome),
+            run("claim", review("claims.toml:sha256:00"), Passed),
+        ]
+    };
+    let reflection = [
+        run("reflecting-fake:jwt", EvidenceKind::Rehearsal, Passed),
+        run("adapter", review("adapter-and-reflection:jwt"), Passed),
+    ];
+    assert!(!meets(beside(Passed)));
+    assert!(meets([beside(Passed), reflection.to_vec()].concat()));
+    assert!(!meets([beside(Failed), reflection.to_vec()].concat()));
+    for missing in 0..2 {
+        let mut records = [beside(Passed), reflection.to_vec()].concat();
+        records.remove(2 + missing);
+        assert!(!meets(records));
+    }
+}
+
 #[test]
 fn the_peer_list_must_be_independent_of_observations_and_complete() {
     let id: rtk_types::CapabilityId = "interop.age".parse().unwrap();

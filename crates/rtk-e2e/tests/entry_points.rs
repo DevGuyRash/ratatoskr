@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// The program's package and name, whether it answers `--version` and `--help`, and one command
+/// The program's package and name, whether it answers `--help`, and one command
 /// that gets past its argument parser. `DIR` stands for an empty directory. `rtk-cell-init` is not
 /// here: it is the first process of a virtual machine and parses no arguments.
 const PROGRAMS: &[(&str, &str, bool, &[&str])] = &[
@@ -83,5 +83,24 @@ fn every_program_starts_on_a_small_main_stack() {
                 assert!(!output.stdout.is_empty(), "{name} {args:?} says nothing");
             }
         }
+    }
+}
+
+/// PRD §23.2: a build always describes itself together with its evidence manifest.
+#[test]
+fn every_program_gives_its_version_with_the_evidence_of_its_own_build() {
+    for (package, name, ..) in PROGRAMS {
+        let program = rtk_testkit::bin_path(package, name);
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(&program, &["--version"], dir.path());
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{name}: {said}");
+        let build: String = rtk_crypto::sha256(&std::fs::read(&program).unwrap())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert!(said.contains(&format!("{name} ")), "{said}");
+        assert!(said.contains(&build), "{said}");
+        assert!(said.contains("unproven in this build"), "{said}");
     }
 }

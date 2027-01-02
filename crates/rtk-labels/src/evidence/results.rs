@@ -45,19 +45,29 @@ impl EvidenceKind {
             Self::OperationalDrill => EvidenceStatus::OperationallyTested,
         }
     }
-    fn complete(&self, capability: &CapabilityId, case: &str) -> bool {
+    fn well_formed(&self) -> bool {
         match self {
             Self::IndependentReview {
-                reviewer,
+                reviewer, scope, ..
+            } => valid_reference(reviewer) && valid_reference(scope),
+            _ => true,
+        }
+    }
+    /// §23.2: whether a passed run of this kind is the exercise its status asks for. An adapter's
+    /// canonical-scenario rehearsal or definition-of-done review (§23.5) is good evidence that
+    /// shows nothing about reflection, so it neither earns the status nor takes it away.
+    fn establishes(&self, capability: &CapabilityId, case: &str) -> bool {
+        let adapter = capability.as_str().starts_with("secret.adapter.");
+        match self {
+            Self::IndependentReview {
                 scope,
                 usability_record,
+                ..
             } => {
-                valid_reference(reviewer)
-                    && valid_reference(scope)
-                    && (!capability.as_str().starts_with("secret.adapter.")
-                        || scope
-                            .strip_prefix("adapter-and-reflection:")
-                            .is_some_and(valid_reference))
+                (!adapter
+                    || scope
+                        .strip_prefix("adapter-and-reflection:")
+                        .is_some_and(valid_reference))
                     && (!matches!(
                         capability.as_str(),
                         "ceremony.cli" | "ceremony.frontend" | "identity.device-code"
@@ -65,7 +75,7 @@ impl EvidenceKind {
                         .as_ref()
                         .is_some_and(|r| valid_reference(r)))
             }
-            Self::Rehearsal if capability.as_str().starts_with("secret.adapter.") => case
+            Self::Rehearsal if adapter => case
                 .strip_prefix("reflecting-fake:")
                 .is_some_and(valid_reference),
             _ => true,
@@ -222,7 +232,8 @@ impl EvidenceManifest {
         let mut manifest = Self::new(build_hash, configuration.clone());
         results.sort_by(|a, b| a.source.cmp(&b.source));
         let mut sources = BTreeSet::new();
-        let mut statuses = BTreeMap::<(CapabilityId, EvidenceStatus), bool>::new();
+        // Every run of a kind passed, and one of them is the exercise the status asks for.
+        let mut statuses = BTreeMap::<(CapabilityId, EvidenceStatus), (bool, bool)>::new();
         let mut required = BTreeMap::new();
         let mut observed = BTreeMap::<CapabilityId, BTreeSet<String>>::new();
         let mut coverage = BTreeMap::<ResultTarget, bool>::new();
@@ -267,15 +278,18 @@ impl EvidenceManifest {
                             implementations.len() == 1
                                 && implementations.iter().all(|name| valid_reference(name))
                         };
-                        *statuses
+                        let (all_passed, established) = statuses
                             .entry((id.clone(), EvidenceStatus::InteropTested))
-                            .or_insert(true) &= passed && valid;
+                            .or_insert((true, false));
+                        *all_passed &= passed && valid;
+                        *established = true;
                         continue;
                     }
-                    *statuses
+                    let (all_passed, established) = statuses
                         .entry((id.clone(), record.run.kind.status()))
-                        .or_insert(true) &=
-                        passed && record.run.kind.complete(id, &record.run.case);
+                        .or_insert((true, false));
+                    *all_passed &= passed && record.run.kind.well_formed();
+                    *established |= record.run.kind.establishes(id, &record.run.case);
                 }
                 ResultTarget::Pair {
                     first,
@@ -326,20 +340,20 @@ impl EvidenceManifest {
         // An ordinary implementation-test failure also prevents stronger runtime evidence.
         let failed_implementation: Vec<_> = statuses
             .iter()
-            .filter_map(|((id, status), passed)| {
+            .filter_map(|((id, status), (passed, _))| {
                 (*status == EvidenceStatus::ImplementedUnproven && !passed).then_some(id.clone())
             })
             .collect();
         for id in failed_implementation {
-            statuses.insert((id, EvidenceStatus::ImplementationTested), false);
+            statuses.insert((id, EvidenceStatus::ImplementationTested), (false, false));
         }
-        for ((id, status), passed) in statuses {
+        for ((id, status), (passed, established)) in statuses {
             if status == EvidenceStatus::InteropTested
                 && (required.get(&id).copied() != observed.get(&id) || !required.contains_key(&id))
             {
                 continue;
             }
-            if passed {
+            if passed && established {
                 manifest.set_status(&id, status)?;
             }
         }

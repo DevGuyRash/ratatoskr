@@ -388,7 +388,7 @@ For independent reviews, commit a JSON array of `rtk_labels::evidence::EvidenceR
 
 For each adopted component, save the release build's locked Cargo metadata with the same target and feature selection. Run `cargo xtask vetting cargo-metadata.json record.json` with the committed `rtk_labels::evidence::VettingRecord`. Check the open findings before shipping. Renew the record on any version or enabled feature change. Component vetting alone grants no protocol review.
 
-Use the executable SHA-256 printed by `rtk --version`, `rtk-mcp --version` or `rtk-gateway --version` to find the matching manifest among the published files. Gateway descriptions and MCP initialization include the same reference. Native session offers carry the executable hash under the transcript signatures. For proven broker requirements the connector must still verify the deployment configuration and signer independently. The SDK rejects evidence for a different advertised build.
+Use the executable SHA-256 that every shipped program prints for `--version` to find the matching manifest among the published files. Gateway descriptions and MCP initialization include the same reference. Native session offers carry the executable hash under the transcript signatures. For proven broker requirements the connector must still verify the deployment configuration and signer independently. The SDK rejects evidence for a different advertised build.
 
 ### PostgreSQL release evidence
 
