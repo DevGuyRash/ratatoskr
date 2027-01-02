@@ -31,7 +31,11 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
             supersedes: None,
         }),
     );
-    compose.attachments.push(prepared);
+    compose.attachments.push(
+        prepared
+            .expire_after(rtk_types::DurationMs::from_hours(1))
+            .unwrap(),
+    );
     let id = runtime.endpoint().send(compose).await.unwrap();
     if let Err(error) = client
         .wait_accepted(id, std::time::Duration::from_secs(20))
@@ -111,6 +115,24 @@ async fn production_blob_transport_seals_uploads_and_the_router_reads_authentica
         }
     ));
     copy.attachments.truncate(1);
+    // A copy can inherit this file's end, but cannot restart its lifetime.
+    completed(api.call::<ops::Preflight>(&preview(&copy)).await);
+    copy.attachments[0].expires_after = Some(rtk_types::DurationMs::from_hours(2));
+    assert!(matches!(
+        api.call::<ops::Preflight>(&preview(&copy)).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        api.call::<ops::MessageSend>(&copy).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    copy.attachments[0].expires_after = None;
     runtime.endpoint().burn_local(message).await.unwrap();
     assert!(matches!(
         api.call::<ops::Preflight>(&preview(&copy)).await.reply,

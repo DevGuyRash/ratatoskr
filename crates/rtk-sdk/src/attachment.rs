@@ -141,6 +141,21 @@ pub(crate) fn unreachable(error: &SdkError) -> bool {
     )
 }
 
+/// A stored copy inherits its source's end (§7.9). It cannot replace that
+/// end with another, even when both would separately satisfy the floor.
+pub(crate) fn require_unset_end(attachment: &Attachment) -> Result<()> {
+    if attachment.expires_at.is_some() || attachment.expires_after.is_some() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "cannot replace a file end",
+            outcome = Outcome::PolicyDenied
+        );
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 impl PreparedAttachment {
     /// The attachment of `source` as it is, for a copy inside the same space (§7.3).
     pub(crate) fn shared(source: MessageRef, attachment: &Attachment) -> Self {
@@ -165,19 +180,15 @@ impl PreparedAttachment {
     }
     /// The deadline goes only to members and the sequencer at submission.
     pub fn expire_at(mut self, at: Timestamp) -> Result<Self> {
-        if self.attachment.expires_at.is_some() || self.attachment.expires_after.is_some() {
-            return Err(Outcome::PolicyDenied.into());
-        }
+        require_unset_end(&self.attachment)?;
         self.attachment.expires_at = Some(at);
         Ok(self)
     }
 
     /// Measure the file's own end from message acceptance.
     pub fn expire_after(mut self, duration: rtk_types::DurationMs) -> Result<Self> {
-        if duration == rtk_types::DurationMs::ZERO
-            || self.attachment.expires_at.is_some()
-            || self.attachment.expires_after.is_some()
-        {
+        require_unset_end(&self.attachment)?;
+        if duration == rtk_types::DurationMs::ZERO {
             return Err(Outcome::PolicyDenied.into());
         }
         self.attachment.expires_after = Some(duration);
