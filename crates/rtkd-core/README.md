@@ -74,7 +74,7 @@ The operator's token is also what their agents hold, so no local operation may w
 
 Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names the exact `rtk-cell-init` it was proved with, root installs it beside `rtkd`, and the custodians may then open `/dev/kvm` and read the kernel image. The administrator puts each program in `/opt/ratatoskr/veiled/SHA256/`. Without it, or on a host that cannot build the cell, veiled uses answer `capability-absent`. [Allow up to 55 seconds](../../docs/operations.md#secrets-on-a-machine-of-their-own) for the cell to start and run.
 
-The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
+On Linux and FreeBSD the [administrator can provision confined programs](../../docs/operations.md#start-an-agent-under-the-installed-launcher) independently of the operator’s session. The keeper checks the sandbox before releasing the briefing and run credential. The service observes each run and checks the device’s standing separately from the last run shown in adapter status. Other agents can use [the operator’s session](../rtk-cli/README.md#on-a-linux-system-install). Its starter connects to `/run/rtk-endpoint/starter.sock` on Linux with the operator’s account and credential and takes the program from the operator’s `agents.toml`. A session’s report alone earns no X2.
 
 Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. On Windows the starter reads `%APPDATA%\ratatoskr\agents.toml`. This has not been run on either system.
 
@@ -581,7 +581,7 @@ What goes into `args`, and what comes back in `output`, depends on the use:
 
 A use whose count is shared between devices takes its place in the space's order first, as with `rtk run`. A delegate names no budget.
 
-**In a space that takes secrets for X2 members only,** as the `swarm` template does, everything here and `rtk run` answer `unsupported-for-recipient`, and `rtk secret put` refuses the secret before it is stored. A device declares X1, because its agents reach more than this daemon's gate. Whoever creates the space can leave the minimum out of its policy (`min_s2_enforcement`). A contained use then still answers `policy-denied` until the member's authority names it in `contained_secret_uses`.
+**In a space that takes secrets for X2 members only,** such as the `swarm` template, a member needs device X2 and a confined use path. A single `rtk run` cannot establish device X2. A device can withdraw that class while the adapter still shows a successful last run. A contained use also needs the member’s authority to name it in `contained_secret_uses`.
 
 ## Local API and supervised roles
 

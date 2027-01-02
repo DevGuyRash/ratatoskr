@@ -3683,7 +3683,7 @@ async fn run(
             windows
         )))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
-        // An installed service starts nothing itself: its operator's session does (§17.5).
+        // The installed service chooses the keeper from the administrator's list or the session (§17.5).
         #[cfg(any(
             target_os = "linux",
             target_os = "macos",

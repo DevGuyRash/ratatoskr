@@ -7,9 +7,7 @@ use crate::{Error, Platform, Result};
 use rtk_delivery::{
     self as outbound, BridgeAuthorization, BridgeRoute, NotifyAuthorization, OutboundKind,
 };
-use rtk_policy::{
-    DerivativeExportDecision, DerivativeKind, ProjectionStore, evaluate_derivative_export_kind,
-};
+use rtk_policy::{BridgeConsent, ProjectionStore};
 use rtk_proto::{DerivativePolicy, DisclosedObject, DisclosurePath, RecipientClass};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner,
@@ -777,12 +775,12 @@ impl Delivery {
         let Mode::Notify { opt_ins, .. } = registration.config.mode else {
             return Err(Outcome::PolicyDenied.into());
         };
-        outbound::authorize_notify(authorization).map_err(mapped)?;
-        if !opt_ins.permits(notice.event(), notice.has_sender_alias())
-            || message.space != registration.config.space
-        {
-            return Err(Outcome::PolicyDenied.into());
+        crate::trace::Gate::Notify {
+            authorization: authorization.clone(),
+            opted_in: opt_ins.permits(notice.event(), notice.has_sender_alias()),
+            same_space: message.space == registration.config.space,
         }
+        .check(&registration.store, now)?;
         Ok(Self::new(
             registration,
             message,
@@ -805,38 +803,31 @@ impl Delivery {
         }
         checks.secret |= matches!(input.content, Content::Secret);
         checks.per_principal_burn |= input.per_principal_burn;
-        checks.consent = match evaluate_derivative_export_kind(
-            now,
+        checks.consent = crate::trace::Gate::Consent(BridgeConsent::read(
+            projections,
             input.author,
             input.message.space,
             &input.policy,
-            projections,
-            DerivativeKind::Bridge {
-                platform: registration.config.platform.name().into(),
-                thread: Some(input.thread),
-            },
+            registration.config.platform.name(),
+            Some(input.thread),
             Some(registration.config.id),
             freshness,
-        ) {
-            Ok(DerivativeExportDecision::Allowed) => Ok(()),
-            Ok(_) => Err(Outcome::PolicyDenied),
-            Err(e) => Err(rtk_types::HasOutcome::outcome(&e)),
-        };
-        if matches!(input.origin, MessageOrigin::BridgeAsserted { registration: origin } if origin != registration.config.id)
-        {
-            checks.consent = Err(Outcome::PolicyDenied);
-        }
-        let route = outbound::bridge_route(
-            &checks,
-            matches!(registration.config.mode, Mode::RelaySealed),
-        );
+        ))
+        .check(&registration.store, now)
+        .map_err(|e| e.0);
+        let secret = checks.secret;
+        let route = crate::trace::Crossing {
+            checks,
+            relay: matches!(registration.config.mode, Mode::RelaySealed),
+            another_bridge: matches!(input.origin, MessageOrigin::BridgeAsserted { registration: origin } if origin != registration.config.id),
+        }.route(&registration.store, now);
         let mut content_allowed = false;
         let body = match route {
             BridgeRoute::NotBridged(o) => return Err(o.into()),
             BridgeRoute::Placeholder(_) => Body::Post {
                 text: format!(
                     "{} {}",
-                    if checks.secret {
+                    if secret {
                         SECRET_PLACEHOLDER
                     } else {
                         WITHHELD_PLACEHOLDER

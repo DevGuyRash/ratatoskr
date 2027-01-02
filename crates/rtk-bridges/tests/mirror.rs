@@ -1103,7 +1103,24 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
     })
     .await;
     // Consent is decided again at every attempt, so the resumed post does not leave.
+    let sink = Arc::new(rtk_env::MemorySink::new());
+    let registration = registration.with_trace(sink.clone());
     let resumed = s.bridge.mirror_pass(&registration).await.unwrap();
+    let gates: Vec<_> = sink
+        .take()
+        .into_iter()
+        .filter(|row| row.machine == rtk_bridges::trace::GATE)
+        .map(|row| {
+            let decision = rtk_bridges::trace::replay(&row, Default::default()).unwrap();
+            assert_eq!(row.decision, decision);
+            rtk_codec::from_slice::<Result<(), rtk_types::Outcome>>(&decision).unwrap()
+        })
+        .collect();
+    // Kind and standing still hold, but the author no longer opts in.
+    assert!(
+        matches!(gates.as_slice(), [Ok(()), Ok(()), Err(_)]),
+        "{gates:?}"
+    );
     assert_eq!(resumed.posted, 0, "{resumed:?}");
     assert_eq!(
         s.fake.count(),

@@ -49,9 +49,8 @@ impl BoundaryChecks for NoticeBoundary {
         message: MessageRef,
         kind: OutboundKind,
     ) -> Result<()> {
-        if kind != OutboundKind::NotifyNotice {
-            return Err(Outcome::PolicyDenied.into());
-        }
+        use crate::trace::Gate;
+        Gate::Boundary { kind, notice: true }.check(&registration.store, self.endpoint.now())?;
         let config = registration.config();
         self.endpoint
             .require_fresh_authority_in(config.space)
@@ -72,18 +71,20 @@ impl BoundaryChecks for NoticeBoundary {
             )
             .await
             .map_err(mapped)?;
-        if status.removed {
-            return Err(Outcome::PolicyDenied.into());
+        Gate::Notice {
+            removed: status.removed,
         }
+        .check(&registration.store, self.endpoint.now())?;
         self.endpoint
             .authorize_egress_destination(config.space, registration.destination()?.id)
             .await
             .map_err(mapped)?;
-        let flight = registration
-            .flight()
-            .await?
-            .filter(|f| f.source == message)
-            .ok_or(Error(Outcome::TargetMismatch))?;
+        let flight = registration.flight().await?;
+        Gate::Flight {
+            matches: flight.as_ref().is_some_and(|f| f.source == message),
+        }
+        .check(&registration.store, self.endpoint.now())?;
+        let flight = flight.ok_or(Error(Outcome::TargetMismatch))?;
         self.endpoint
             .check_notice_sources(
                 flight.ids(),

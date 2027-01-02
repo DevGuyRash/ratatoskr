@@ -5769,6 +5769,13 @@
           "guidance": {
             "description": "What members can do now, in words.",
             "type": "string"
+          },
+          "server_records": {
+            "description": "Two positions of the space that the server signed and that cannot both be true. Whoever has\nthe server's key can check them without this device's word. They name the space, the digest\nof each item's header and the server's times, and nothing of what was said.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
           }
         },
         "required": [

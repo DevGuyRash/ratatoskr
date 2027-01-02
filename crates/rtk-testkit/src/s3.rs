@@ -64,6 +64,19 @@ impl FakeStore {
         copy(&self.last_modified, paths);
     }
 
+    /// Hold what `other` holds now, with its versions, locks and dates, as a copied bucket would.
+    pub fn copy_from(&self, other: &Self) {
+        fn copy<T: Clone>(to: &Mutex<T>, from: &Mutex<T>) {
+            let value = from.lock().unwrap().clone();
+            *to.lock().unwrap() = value;
+        }
+        copy(&self.objects, &other.objects);
+        copy(&self.next_tag, &other.next_tag);
+        copy(&self.retention, &other.retention);
+        copy(&self.requested_retention, &other.requested_retention);
+        copy(&self.last_modified, &other.last_modified);
+    }
+
     pub fn retention_dates(&self) -> Vec<String> {
         self.retention
             .lock()

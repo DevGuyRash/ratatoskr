@@ -31,6 +31,7 @@ pub mod service;
 pub mod start;
 pub mod store;
 mod threads;
+pub mod trace;
 #[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub mod transport;
 pub mod updates;

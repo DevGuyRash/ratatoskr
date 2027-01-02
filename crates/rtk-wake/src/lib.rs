@@ -1780,6 +1780,16 @@ pub enum MentionResult {
 }
 
 impl MentionResult {
+    /// §6.8. Both a gateway delegate and a bridge-asserted identity need an
+    /// appearance in a readable thread as well as current membership.
+    pub fn scoped(member: bool, appeared: bool) -> Self {
+        if member && appeared {
+            Self::Valid
+        } else {
+            Self::Unresolved
+        }
+    }
+
     /// The typed outcome the mentioner is shown, if any.
     pub fn outcome(&self) -> Option<Outcome> {
         match self {

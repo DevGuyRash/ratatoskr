@@ -39,6 +39,8 @@ struct Machine {
     /// What the daemon says, which a failed test shows.
     log: File,
     sent: u32,
+    /// Whether its programs record what they decide from the next start on.
+    traced: bool,
 }
 
 impl Machine {
@@ -62,6 +64,7 @@ impl Machine {
             daemon: None,
             log: tempfile::tempfile().unwrap(),
             sent: 0,
+            traced: false,
         }
     }
 
@@ -295,6 +298,9 @@ impl Machine {
             }
             None => self.command(None, &["daemon", "run"]),
         };
+        if self.traced {
+            command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
+        }
         let child = command
             .env("RUST_LOG", "info,rtk_sdk=debug,rtkd_core=debug")
             .stdout(Stdio::null())
@@ -1430,6 +1436,8 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
     person.home.stop();
 }
 
+#[path = "support/decisions.rs"]
+mod decisions;
 #[path = "support/security_key.rs"]
 mod security_key;
 use security_key::SecurityKey;
@@ -1487,6 +1495,9 @@ fn a_person_recovers_with_the_code_their_security_key_keeps() {
 #[test]
 fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
     let mut person = Person::new();
+    person.home.stop();
+    person.home.traced = true;
+    person.home.start();
     let next = person.recover("next", &person.written);
     let of = json!({"principal": person.principal}).to_string();
     let pending = person
@@ -1536,6 +1547,23 @@ fn a_person_settles_a_contested_recovery_with_their_daemon_and_their_code() {
     person.decides(&third.device);
     person.does_not_decide(&next.device);
     person.home.stop();
+
+    // ---- The device and the server decided all of it by what they recorded (§15.4) ----
+    let mut records = decisions::recorded(&person.home.state);
+    if let Some(server) = &person.home.server {
+        records.extend(decisions::recorded(server));
+    }
+    let controllers = rtk_sdk::controller_trace::MACHINE;
+    for machine in [controllers, rtk_broker::identity_trace::MACHINE] {
+        assert!(decisions::decided_again(&records, machine) > 0, "{machine}");
+        // The objection, the settlement and the third device each changed what was decided.
+        let mut decided: Vec<_> = (records.iter())
+            .filter(|record| record.machine == machine)
+            .map(|record| &record.decision)
+            .collect();
+        decided.dedup();
+        assert!(decided.len() > 3, "{machine} decided {}", decided.len());
+    }
 }
 
 /// The clocks of two machines never agree exactly (§3.9). Whoever joins the server with one that is

@@ -131,6 +131,8 @@ mod store;
 #[cfg(feature = "postgres")]
 mod store_pg;
 mod twin;
+#[cfg(feature = "test-support")]
+mod use_trace;
 mod usepath;
 mod value;
 pub mod verifier;

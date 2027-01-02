@@ -2079,6 +2079,6 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
         "AT-CAN-07/08: waits for the first green run of rtk-e2e --test canonical, which drives bound-use HTTP, custodian relay, partitioned spending and projection through takeover and restore, with the evidence kept and lost",
-        "INV-73: the real programs run the scenario under crashes, lost writes, restores and a provider that ignores keys. A server that lies and one that partners with another need their own drivers",
+        "INV-73: waits for the first green runs of rtk-e2e --test canonical, whose last cases have a server that tells two histories, and of rtk-e2e --test across_brokers two_histories, where a partner's server does",
     ].map(str::to_owned).to_vec()
 }
