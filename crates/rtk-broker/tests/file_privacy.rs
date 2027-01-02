@@ -10,39 +10,15 @@ use rtk_broker::{
 };
 use rtk_env::Clock;
 use rtk_proto::{BurnRequest, SendAccepted, Signed};
-use std::sync::{Arc, Mutex};
-
-#[derive(Clone, Default)]
-struct Capture(Arc<Mutex<Vec<u8>>>);
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Everything the servers of this program log.
-static LOGS: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(|| {
-    let logs = Capture::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).unwrap();
-    logs
-});
+use rtk_testkit::logged;
+use std::sync::Arc;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protected_file_route() {
-    let logs = LOGS.clone();
+    logged();
     for backend in [Backend::Sqlite, Backend::Postgres] {
         let env = Env::new(backend).await.unwrap();
-        rtk_testkit::boxed(|| route(env, logs.clone())).await;
+        rtk_testkit::boxed(|| route(env)).await;
     }
 }
 
@@ -123,14 +99,14 @@ async fn ceiling_ends_file(env: Env) {
 /// §19: the operator hears until when withheld files are kept, and again when a hold moves the date.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_after_a_restore_moves_the_reported_cleanup_date() {
-    let logs = LOGS.clone();
+    logged();
     for backend in [Backend::Sqlite, Backend::Postgres] {
         let env = Env::new(backend).await.unwrap();
-        rtk_testkit::boxed(|| moved_date(env, logs.clone())).await;
+        rtk_testkit::boxed(|| moved_date(env)).await;
     }
 }
 
-async fn moved_date(env: Env, logs: Capture) {
+async fn moved_date(env: Env) {
     use rtk_types::{DurationMs, Generation, RetentionClass};
     let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {
@@ -164,27 +140,23 @@ async fn moved_date(env: Env, logs: Capture) {
     let backup = older_primary(&env).await;
     let said = |days| {
         let until = clock.now().saturating_add(DurationMs::from_days(days));
-        (space.to_string(), until.rfc3339())
+        (space.to_string(), until.as_millis())
     };
-    let hears = |(space, until): (String, String)| {
-        let logs = logs.clone();
-        async move {
-            tokio::time::timeout(WAIT, async {
-                loop {
-                    let output = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
-                    if output.lines().any(|line| {
-                        line.contains("cleanup of withheld files deferred")
-                            && line.contains(&space)
-                            && line.contains(&until)
-                    }) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let hears = |(space, until): (String, u64)| async move {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if logged().iter().any(|row| {
+                    row["sentence"] == "cleanup of withheld files deferred"
+                        && row["fields"]["space"] == space.as_str()
+                        && row["fields"]["until"]["unix_ms"] == until
+                }) {
+                    break;
                 }
-            })
-            .await
-            .unwrap()
-        }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
     };
     let broker = counting::restore_files(&env, &backup, space, start())
         .await
@@ -221,7 +193,7 @@ async fn no_reference(env: &Env, stores: &Stores, blob: [u8; 32]) {
     }
 }
 
-async fn route(env: Env, logs: Capture) {
+async fn route(env: Env) {
     let ca = PeerCa::new();
     let b_org = Org::new(false);
     let r_org = Org::new(false);
@@ -394,10 +366,9 @@ async fn route(env: Env, logs: Capture) {
     h.stop().await;
     r.stop().await;
     q.stop().await;
-    let capture = logs.0.lock().unwrap();
-    let output = String::from_utf8_lossy(&capture);
-    assert!(output.contains(&space.to_string()));
+    let output = serde_json::to_string(&logged()).unwrap();
+    assert!(output.contains("crates/rtk-broker/"));
     assert!(!output.contains(&data_encoding::HEXLOWER.encode(&blob)));
-    assert!(!output.contains(&format!("{blob:?}")));
-    assert!(!capture.windows(32).any(|part| part == blob));
+    let bytes = blob.map(|byte| byte.to_string()).join(",");
+    assert!(!output.contains(&bytes));
 }

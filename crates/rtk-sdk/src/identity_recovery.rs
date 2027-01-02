@@ -14,6 +14,7 @@
 //! once it is connected, so it holds the entry itself. Neither the code nor anything derived from it but those two
 //! signatures ever leaves the native client.
 
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityRecord, LinkApproval, RecoveredControllers,
     RecoveryAdmission, RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
@@ -23,6 +24,7 @@ use rtk_types::{ClientClass, DeviceId, HasOutcome, KeyCustody, Outcome, Principa
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts, RecoveryChange};
+use crate::first_code::Why;
 use crate::store::kind;
 use crate::{BrokerClient, Endpoint, Result, SdkError};
 
@@ -229,20 +231,17 @@ fn checked(
 pub(crate) struct Ignored {
     principal: PrincipalId,
     device: DeviceId,
-    why: String,
+    why: Why,
 }
 
 impl Ignored {
     /// `record`, where that is a recovery and something before it in the journal may be missing here.
     pub(crate) fn unread(record: &IdentityRecord) -> Option<Self> {
-        Self::of(
-            record,
-            "its journal is not read as far as this yet".to_owned(),
-        )
+        Self::of(record, Why::Unread)
     }
 
     /// `record`, where that is a recovery, and `why`.
-    pub(crate) fn of(record: &IdentityRecord, why: String) -> Option<Self> {
+    pub(crate) fn of(record: &IdentityRecord, why: Why) -> Option<Self> {
         let IdentityRecord::Recovery {
             certificate: Some(certificate),
             ..
@@ -259,7 +258,7 @@ impl Ignored {
 
     /// Leave a line that says so, once for each reason.
     pub(crate) fn say(&self, ctx: &Ctx<'_>) -> Result<()> {
-        crate::first_code::ignored(ctx, self.principal, self.device, &self.why)
+        crate::first_code::ignored(ctx, self.principal, self.device, self.why)
     }
 }
 
@@ -501,7 +500,14 @@ impl Endpoint {
                 .unwrap_or_default();
             waiting.push(announced);
             ctx.tx.put(ADMITTED, principal.as_bytes(), &waiting)?;
-            tracing::info!(target: "rtk_sdk", %principal, device = %certificate.device, "device admitted by the recovery signer");
+            note!(
+                Info,
+                Step::Admission,
+                "device admitted by the recovery signer; its announcement waits",
+                principal,
+                device = certificate.device,
+                waiting = waiting.len()
+            );
             approval(&facts, admission.certificate, signer)
         })
         .await
@@ -537,7 +543,14 @@ impl Endpoint {
             {
                 Ok(()) => announced.push(record),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a recovery was not announced, and its device stays unpublished");
+                    note!(
+                        Error,
+                        Step::Admission,
+                        "a recovery was not announced, and its device stays unpublished",
+                        principal,
+                        announced = announced.len(),
+                        outcome = error.outcome()
+                    );
                     refused = Some(error);
                     break;
                 }

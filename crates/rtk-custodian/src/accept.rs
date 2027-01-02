@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::ingest::{activates, version_id};
 use crate::protocol::AcceptFacts;
 use crate::state::{HandleRecord, LedgerEvent, UseLedgerEntry};
+use rtk_env::log::{Step, note};
 use rtk_proto::{IngestOrigin, SecretPayload};
 use rtk_secrets::ledger::LeakageLedger;
 use rtk_secrets::machine::UseState;
@@ -939,7 +940,12 @@ impl Custodian {
             )
             .await?;
         if record.origin == IngestOrigin::ImportFromDevice {
-            tracing::info!("accepted a secret imported from another device");
+            note!(
+                Info,
+                Step::Custodian,
+                "accepted a secret imported from another device",
+                handle = record.bundle.policy.handle
+            );
         }
         self.render(&record).await
     }

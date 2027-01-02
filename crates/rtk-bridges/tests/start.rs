@@ -940,10 +940,10 @@ async fn whose_name_world() {
     pki.kt_named(carol, BOB_HANDLE, Active);
     later().await;
     {
-        let shown = shown::Shown::default();
-        let _guard = tracing::subscriber::set_default(shown.clone());
+        let lines = || shown::refusals(s.space, "somebody on the platform asked for a name");
+        assert_eq!(lines(), 0);
         assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
-        assert_eq!(shown.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(lines(), 1);
     }
     assert!(j.read_by_the_bridge().await.is_empty(), "nobody was asked");
     // Then it is hers alone.

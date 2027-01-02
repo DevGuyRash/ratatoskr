@@ -9,6 +9,7 @@ use crate::ops::DispatchContext;
 use crate::{Error, Result};
 use rtk_adapters::AdapterError;
 use rtk_adapters::file_drop::{FileDrop, Shown};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{InboxState, Unread};
 use rtk_types::{HasOutcome, Outcome, WakeTier};
 use rtk_wake::NotificationFlags;
@@ -48,7 +49,13 @@ pub(super) async fn run(
         let (written, outcome) = match passed {
             Ok(written) => (written, None),
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "file drop is behind its inbox");
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "file drop is behind its inbox; tried again later",
+                    principal,
+                    outcome = error.outcome()
+                );
                 (Written::default(), Some(error.outcome()))
             }
         };
@@ -164,7 +171,14 @@ async fn pass(
                 continue;
             }
             Err(error) => {
-                tracing::debug!(outcome = %error.outcome(), "a message is not in the file drop");
+                note!(
+                    Debug,
+                    Step::Agent,
+                    "a message is not in the file drop",
+                    principal = agent.runtime.principal(),
+                    message = entry.message,
+                    outcome = error.outcome()
+                );
                 written.withheld += 1;
                 continue;
             }

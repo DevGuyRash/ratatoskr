@@ -5,6 +5,7 @@ use crate::{Error, Result};
 use rtk_broker::MetadataExtension;
 use rtk_crypto::VerifyingKey;
 use rtk_crypto::private_fs;
+use rtk_env::log::{Step, note};
 use rtk_proto::{Card, PublicHeader};
 use rtk_types::{HasOutcome, Outcome, RegistrationId};
 use rtk_wasm::{
@@ -293,14 +294,23 @@ impl LivePolicy {
             }
             let job = tokio::task::spawn_blocking(move || {
                 if let Err(e) = self.poll() {
-                    tracing::warn!(outcome = %e.outcome(), "broker policy update failed");
+                    note!(
+                        Warn,
+                        Step::Extension,
+                        "broker policy update failed; tried again in a second",
+                        outcome = e.outcome()
+                    );
                 }
                 self
             });
             match job.await {
                 Ok(live) => self = live,
                 Err(_) => {
-                    tracing::warn!("broker policy watcher stopped");
+                    note!(
+                        Error,
+                        Step::Extension,
+                        "broker policy watcher stopped: changes to the policy are not read until a restart"
+                    );
                     return stop.await;
                 }
             }

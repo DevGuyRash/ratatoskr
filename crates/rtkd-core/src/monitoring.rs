@@ -1,5 +1,6 @@
 //! Continuous direct-witness and operator monitoring (PRD §3.8, §7.6–§7.7).
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_types::HasOutcome;
 use serde::{Deserialize, Serialize};
 use std::{net::IpAddr, path::Path, sync::Arc};
@@ -136,7 +137,12 @@ impl Monitor {
                     )
                     .await;
                 if let Err(error) = cycle {
-                    tracing::debug!(outcome = %error.outcome(), "key transparency not refreshed");
+                    note!(
+                        Warn,
+                        Step::Maintenance,
+                        "key transparency not refreshed; tried again in a minute",
+                        outcome = error.outcome()
+                    );
                 }
                 observed.send_replace(true);
             }

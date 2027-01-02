@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use rtk_custodian::ModelReservation;
 use rtk_custodian::adapter::{OperationManifest, ParamMap};
 use rtk_delivery::{BudgetCommand, BudgetId, CostInput, ProviderModel, Reservation};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{EffectPermit, Endpoint};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{HasOutcome, Outcome, RequestId, SpaceId};
@@ -141,7 +142,13 @@ pub(crate) async fn settle(
             .monetary_budget(BudgetCommand::Ambiguous { ledger, request })
             .await
     {
-        tracing::warn!(outcome = %error.outcome(), "provider reservation stays reserved until recovery settles it");
+        note!(
+            Warn,
+            Step::Gateway,
+            "provider reservation stays reserved until recovery settles it",
+            request,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -153,7 +160,13 @@ pub(crate) async fn cancel_unstarted(endpoint: &Endpoint, ledger: BudgetId, requ
         .monetary_budget(BudgetCommand::Cancel { ledger, request })
         .await
     {
-        tracing::warn!(outcome = %error.outcome(), "provider reservation stays reserved until recovery settles it");
+        note!(
+            Warn,
+            Step::Gateway,
+            "reservation of a provider call that was not sent stays until recovery settles it",
+            request,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -172,7 +185,15 @@ pub(crate) async fn watch<T>(
             .wait_provider_cancel(ledger, permit.space, permit.request)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "provider cancellation unavailable");
+            note!(
+                Warn,
+                Step::Gateway,
+                "provider cancellation unavailable; the call runs to its end",
+                space = permit.space,
+                request = permit.request,
+                attempt = permit.attempt,
+                outcome = error.outcome()
+            );
             return;
         }
         loop {

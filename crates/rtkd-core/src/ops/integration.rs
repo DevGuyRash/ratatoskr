@@ -1,5 +1,6 @@
 //! Broker integration surfaces, including signed directory search (PRD §13.1, §17.6).
 use super::*;
+use rtk_env::log::{Step, note};
 
 /// Dispatch requests that need broker-owned integration services.
 ///
@@ -135,7 +136,13 @@ async fn directory(
                     Ok(Some(proof)) => endpoint.verify_strangers_card(card, proof).await,
                     Ok(None) => Err(error),
                     Err(error) => {
-                        tracing::debug!(outcome = %error.outcome(), "directory owner not resolved");
+                        note!(
+                            Debug,
+                            Step::Discovery,
+                            "directory owner not resolved",
+                            owner = card.statement.owner,
+                            outcome = error.outcome()
+                        );
                         unresolved += 1;
                         continue;
                     }

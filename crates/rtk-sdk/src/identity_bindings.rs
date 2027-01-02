@@ -15,6 +15,7 @@
 //! the journal holds before the revocation: a grant or renewal one of them makes counts for
 //! nothing, and no other step counts the key's signature from that time on.
 
+use rtk_env::log::{self, note};
 use rtk_identity::{
     BindingEvidence, BindingRevocation, BindingRevocationProof, ExternalRoleBinding,
     IdentityAttestation, IdentityState, RevocationState, StatementState,
@@ -645,7 +646,14 @@ fn rebuild(
                         renew(&mut candidate, owner, renewal, at, &others, verifier)
                     };
                 if let Err(error) = renewed {
-                    tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding's renewal does not verify; the binding stands as it was");
+                    note!(
+                        Refused,
+                        log::Step::Admission,
+                        "a stored role binding's renewal does not verify; the binding stands as it was",
+                        at = at.at,
+                        position = at.position,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 } else {
                     *binding = candidate;
                 }
@@ -662,7 +670,14 @@ fn rebuild(
             Ok(Some(binding)) => bindings[index] = Some(binding),
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding no longer verifies");
+                note!(
+                    Refused,
+                    log::Step::Admission,
+                    "a stored role binding no longer verifies and does not count",
+                    at = at.at,
+                    position = at.position,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 bindings[index] = None;
                 refused[index] = true;
             }
@@ -1119,7 +1134,13 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         .filter(|version| version.replaced_at >= since)
         .min_by_key(|version| version.replaced_at);
     if let Some(version) = first {
-        tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        note!(
+            Warn,
+            log::Step::Consent,
+            "consent manifest returned to its version before a suspect range",
+            since,
+            replaced_at = version.replaced_at
+        );
         crate::consent::changing(ctx)?;
         let reverted = match ctx
             .tx
@@ -1459,7 +1480,13 @@ pub(crate) fn install_authorized(
     if own {
         ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
     }
-    tracing::info!(target: "rtk_sdk", "external-key role binding installed");
+    note!(
+        Info,
+        log::Step::Admission,
+        "external-key role binding installed",
+        principal,
+        own
+    );
     Ok(())
 }
 
@@ -1487,7 +1514,14 @@ pub(crate) fn apply_journaled_revocations(
             RevocationState::Authorized => {}
             RevocationState::Unbound => continue,
             RevocationState::Refused(error) => {
-                tracing::debug!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(error), "a journaled binding revocation is not authorized");
+                note!(
+                    Refused,
+                    log::Step::Admission,
+                    "a journaled binding revocation is not authorized",
+                    principal,
+                    position = record.position,
+                    outcome = rtk_types::HasOutcome::outcome(error)
+                );
                 continue;
             }
         }
@@ -1513,7 +1547,14 @@ pub(crate) fn apply_journaled_revocations(
             .find(|(id, ..)| *id == revocation.binding)
             .map(|(.., mut binding)| binding.record_journaled_revocation(revocation, point));
         if let Some(Err(error)) = &applies {
-            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(error), "a journaled binding revocation does not apply");
+            note!(
+                Refused,
+                log::Step::Admission,
+                "a journaled binding revocation does not apply",
+                principal,
+                position = record.position,
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
         }
         if !matches!(applies, Some(Ok(()))) {
             continue;

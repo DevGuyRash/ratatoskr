@@ -10,6 +10,7 @@
 //! refuses to journal a renewal for one that is revoked.
 
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, replaces, to_renew,
     window_differs,
@@ -139,7 +140,13 @@ fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
         ctx.now,
         facts,
     ))? {
-        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a renewed credential did not check");
+        note!(
+            Refused,
+            Step::Admission,
+            "a renewed credential did not check; the one held stays",
+            principal,
+            outcome
+        );
         return Ok(false);
     }
     if ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
@@ -322,7 +329,13 @@ impl Endpoint {
                     ctx.tx.put(PAST_AUTHORITIES, &key, &past)?;
                 }
             }
-            tracing::info!(target: "rtk_sdk", "own credential renewed");
+            note!(
+                Info,
+                Step::Admission,
+                "own credential renewed",
+                principal = identity.certificate.statement.principal,
+                authority_changed = changed
+            );
             Ok(true)
         })
         .await
@@ -390,10 +403,23 @@ impl Endpoint {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;
-            match CredentialRenewal::sign(&with_roles(ctx,held)?, certificate, &authority, window, ctx.now) {
+            match CredentialRenewal::sign(
+                &with_roles(ctx, held)?,
+                certificate,
+                &authority,
+                window,
+                ctx.now,
+            ) {
                 Ok(renewal) => Ok(Some(IdentityRecord::Renewal(renewal))),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a credential could not be renewed");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "a credential due for renewal could not be renewed",
+                        principal,
+                        expiry = held.expiry,
+                        outcome = error.outcome()
+                    );
                     Ok(None)
                 }
             }

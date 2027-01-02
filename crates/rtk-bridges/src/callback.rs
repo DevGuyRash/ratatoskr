@@ -18,6 +18,7 @@ use crate::transport::{BoundUseAuthorizer, CustodianPlatform, Gate};
 use crate::{Error, Result};
 use rtk_crypto::ComputePool;
 use rtk_custodian::adapter::platform::Request;
+use rtk_env::log::{Step, note};
 use rtk_types::{Outcome, SecretHandleId};
 use rtk_webhooks::signing::{MacAdapter, MacInput};
 use std::sync::Arc;
@@ -140,7 +141,12 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
         let event = match delivered {
             Delivered::Event(event) => event,
             Delivered::Ignored(outcome) => {
-                tracing::debug!(%outcome, "platform delivery acknowledged and not taken in");
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "authentic platform delivery acknowledged and not taken in",
+                    outcome
+                );
                 return Ok(Answer::Accepted);
             }
             Delivered::Answer(words) => return Ok(Answer::Reply(words)),
@@ -154,7 +160,12 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
             Ok(message) => message,
             // An edit or somebody joining: a platform stops calling an address that refuses those.
             Err(Error(outcome)) if proves => {
-                tracing::debug!(%outcome, "platform delivery says nothing");
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "authentic platform delivery holds no message; acknowledged",
+                    outcome
+                );
                 return Ok(Answer::Accepted);
             }
             Err(error) => return Err(error),
@@ -316,7 +327,12 @@ impl<A: BoundUseAuthorizer, G: Gate> MacAdapter for SignatureSecret<A, G> {
             .await
             // A refusal by the custodian decides nothing about the signature.
             .map_err(|error| {
-                tracing::warn!(outcome = %error.0, "custodian gave no signature verdict");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "no signature verdict from the custodian for a platform delivery",
+                    outcome = error.0
+                );
                 rtk_webhooks::Error::new(
                     match error.0 {
                         Outcome::Malformed => Outcome::Malformed,

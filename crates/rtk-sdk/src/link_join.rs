@@ -11,6 +11,7 @@ use crate::join_flow::{self, JoinProgress};
 use crate::links::{mapped, private_get, private_put};
 use crate::space::{self, Invitation};
 use crate::{BrokerClient, Endpoint, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_links::admission::{AdmissionContext, comparison_code};
 use rtk_links::machine::Declaration;
 use rtk_links::ticket::{OpenedTicket, Redemption, TicketCredential};
@@ -950,7 +951,13 @@ impl BrokerClient {
             let tasks = match self.poll_tickets(space).await {
                 Ok(tasks) => tasks,
                 Err(error) => {
-                    tracing::debug!(%space, outcome = %error.outcome(), "join link redemptions deferred");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "join link redemptions of a space not read; asked again next pass",
+                        space,
+                        outcome = error.outcome()
+                    );
                     continue;
                 }
             };
@@ -1006,7 +1013,13 @@ impl BrokerClient {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = settled {
-                    tracing::debug!(outcome = %error.outcome(), "redemption deferred");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "a redemption was not taken in or refused; tried again next pass",
+                        space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

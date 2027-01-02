@@ -25,10 +25,12 @@ use crate::Result;
 use crate::device_changes::ByCertificate;
 use crate::endpoint::Ctx;
 use crate::facts::{self, ChainEntry, PrincipalFacts};
+use crate::first_code::Why;
 use crate::identity_journal::{entries, is_own, read_through};
 use crate::identity_recovery::Ignored;
+use rtk_env::log::{Step, note};
 pub(crate) use rtk_identity::history::Told;
-use rtk_identity::history::{History, Known};
+use rtk_identity::history::{History, IgnoredRecovery, Known};
 use rtk_identity::{
     ContestedDevices, DeviceSetChange, IdentityEvent, IdentityRecord, JournalIndex,
     JournaledIdentity,
@@ -105,7 +107,13 @@ pub(crate) fn hear_all(
     derive(ctx, principal, read_through(ctx, principal)?, told.clone())?;
     let held = facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
     if told.iter().any(|told| !has(&held, &told.change)) {
-        tracing::info!(target: "rtk_sdk", %principal, "a device-set change that was told did not check");
+        note!(
+            Refused,
+            Step::Admission,
+            "a device-set change that was told did not check",
+            principal,
+            told = told.len()
+        );
     }
     Ok(())
 }
@@ -250,7 +258,13 @@ pub(crate) fn derive(
     let set = match crate::receive::verdict(set)? {
         Ok(set) => set,
         Err(outcome) => {
-            tracing::warn!(target: "rtk_sdk", %principal, %outcome, "the first device of an identity does not check now, so its journal is not followed");
+            note!(
+                Warn,
+                Step::Admission,
+                "the first device of an identity does not check now, so its journal is not followed",
+                principal,
+                outcome
+            );
             return Ok(());
         }
     };
@@ -282,8 +296,8 @@ pub(crate) fn derive(
             && let Some(why) = journaled.ignored(record)
         {
             let why = match why {
-                Some(why) => why,
-                None => first.why_none.to_owned(),
+                IgnoredRecovery::NoCode => first.why_none,
+                why => Why::Checked(why),
             };
             if let Some(ignored) = Ignored::of(record, why) {
                 ignored.say(ctx)?;
@@ -321,7 +335,13 @@ pub(crate) fn derive(
         }
     }
     if left > 0 {
-        tracing::info!(target: "rtk_sdk", %principal, changes = left, "something told of an identity does not fit its journal and does not count");
+        note!(
+            Refused,
+            Step::Admission,
+            "something told of an identity does not fit its journal and does not count",
+            principal,
+            changes = left
+        );
     }
     for lists in [whole.facts, journaled.facts] {
         let facts = PrincipalFacts {
@@ -339,7 +359,13 @@ pub(crate) fn derive(
             if let Err(outcome) =
                 crate::receive::verdict(facts::record_derived(ctx.tx, trust, ctx.now, facts))?
             {
-                tracing::error!(target: "rtk_sdk", %principal, %outcome, "a derived history of an identity did not check as a whole");
+                note!(
+                    Error,
+                    Step::Admission,
+                    "a derived history of an identity did not check as a whole",
+                    principal,
+                    outcome
+                );
                 continue;
             }
         }
@@ -348,7 +374,14 @@ pub(crate) fn derive(
         }
         break;
     }
-    tracing::debug!(target: "rtk_sdk::device_history", %principal, entries = journal.len(), steps = visits + index.steps(), "derived the devices of an identity");
+    note!(
+        Debug,
+        Step::Admission,
+        "derived the devices of an identity",
+        principal,
+        entries = journal.len(),
+        steps = visits + index.steps()
+    );
     Ok(())
 }
 

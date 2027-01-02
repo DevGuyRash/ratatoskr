@@ -15,6 +15,7 @@ use crate::outbound::PlatformTransport;
 use crate::registration::Registration;
 use crate::store::{get, key, put};
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 
@@ -360,7 +361,13 @@ impl<T: PlatformTransport> Bridge<T> {
             [] => None,
             [one] => Some(*one),
             several => {
-                tracing::warn!(target: "rtk_service", %space, members = ?several, "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked. The organization's identity authority has to give the name to one of them");
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked; the organization's identity authority has to give the name to one of them",
+                    space,
+                    holders = several.len()
+                );
                 None
             }
         };

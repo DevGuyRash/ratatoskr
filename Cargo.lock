@@ -6234,7 +6234,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls",
  "tokio-tungstenite",
- "tracing",
  "url",
  "zeroize",
 ]
@@ -7013,7 +7012,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
- "tracing",
  "url",
  "webpki-roots",
  "x509-parser",
@@ -7122,7 +7120,6 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 

@@ -13,6 +13,7 @@ use crate::registration::{ATTACHMENT, Attachment, Declaration, Local, Registrati
 use crate::store::{BridgeStore, get, key, put};
 use crate::{Error, Platform, Result};
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_proto::{AuthorityEvent, RegistrationKind};
 use rtk_sdk::{BrokerClient, Endpoint, IngestRoute};
 use rtk_types::{Outcome, PrincipalId, RegistrationId, Seq, SpaceId, Timestamp};
@@ -262,7 +263,14 @@ impl<T> Bridge<T> {
                             break;
                         }
                         Err(error) => {
-                            tracing::debug!(outcome = %error.0, "attachment declaration refused");
+                            note!(
+                                Refused,
+                                Step::Bridge,
+                                "attachment declaration refused and passed over",
+                                space,
+                                registration,
+                                outcome = error.0
+                            );
                         }
                     }
                 }
@@ -293,7 +301,14 @@ impl<T> Bridge<T> {
             })
             .await?;
         if changed {
-            tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment waiting for retry");
+            note!(
+                Warn,
+                Step::Bridge,
+                "attachment scan stops at this declaration until it can be read",
+                space,
+                registration,
+                outcome
+            );
         }
         Ok(())
     }
@@ -424,7 +439,14 @@ impl<T> Bridge<T> {
         {
             Ok(()) => Ok(Some(Adoption::Adopted(id))),
             Err(error) => {
-                tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "attachment adopted but not ready; retried next pass",
+                    space,
+                    registration = id,
+                    outcome = error.0
+                );
                 Ok(None)
             }
         }
@@ -435,13 +457,32 @@ impl<T> Bridge<T> {
     /// stops another, the scan or the daemon.
     async fn resume_pending(&self) -> Vec<Adoption> {
         let mut finished = Vec::new();
-        let Ok(held) = self.attachments().await else {
-            return finished;
+        let held = match self.attachments().await {
+            Ok(held) => held,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "held attachments not readable; none is finished this pass",
+                    outcome = error.0
+                );
+                return finished;
+            }
         };
         let now = self.clock.now();
         for id in held {
-            let Ok(registration) = Registration::open(self.store.clone(), id).await else {
-                continue;
+            let registration = match Registration::open(self.store.clone(), id).await {
+                Ok(registration) => registration,
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "held attachment cannot be opened",
+                        registration = id,
+                        outcome = error.0
+                    );
+                    continue;
+                }
             };
             if !registration.is_live(now).await || self.ready(id).await.unwrap_or(true) {
                 continue;
@@ -452,7 +493,13 @@ impl<T> Bridge<T> {
             match self.make_ready(&registration, destination).await {
                 Ok(()) => finished.push(Adoption::Adopted(id)),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "held attachment still not ready; retried next pass",
+                        registration = id,
+                        outcome = error.0
+                    );
                 }
             }
         }
@@ -771,11 +818,32 @@ impl<T> Bridge<T> {
             })
             .await?;
         if anew && matches!(refusal, Refusal::Creator) {
-            tracing::warn!(target: "rtk_service", %space, %registration, %outcome, "this bridge was attached to a space and does not join it: `spaces` in bridge.toml names another creator than the one who signed that space's policy. Ask the space's creator for both IDs");
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and does not join it: `spaces` in bridge.toml names another creator than the one who signed that space's policy; ask the space's creator for both IDs",
+                space,
+                registration,
+                outcome
+            );
         } else if anew && *outcome == Outcome::Malformed {
-            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it: what was left for it cannot be read here, as when the daemon of whoever attached it or this service runs an older version. Update both, then attach the bridge again");
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and has not joined it: what was left for it cannot be read here, as when the daemon of whoever attached it or this service runs an older version; update both, then attach the bridge again",
+                space,
+                registration,
+                outcome
+            );
         } else if anew {
-            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it");
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and has not joined it",
+                space,
+                registration,
+                outcome
+            );
         }
         Ok(())
     }

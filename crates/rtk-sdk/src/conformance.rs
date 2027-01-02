@@ -8,6 +8,7 @@
 //! `ceremony-required` and signs nothing; a confirmation it does sign binds the digest of the
 //! rendering this library produced.
 
+use rtk_env::log::{Step, note};
 use rtk_kt::{ReleaseSignerSet, ReleaseUpdate, TransparencyPublicKey, WitnessPolicy};
 use rtk_proto::Proposal;
 use rtk_types::{DurationMs, Outcome, Timestamp};
@@ -89,7 +90,14 @@ impl Endpoint {
                 &trust.log_key,
             )
             .map_err(|error| {
-                tracing::warn!(target: "rtk_sdk", %error, "client release did not verify");
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "client release did not verify",
+                    installed,
+                    offered = update.artifact.version,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 SdkError::Outcome(Outcome::SignatureInvalid)
             })?;
             let verified = VerifiedRelease {

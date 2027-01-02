@@ -16,6 +16,7 @@ use crate::registration::{
 };
 use crate::store::{BridgeStore, key};
 use crate::{Error, Platform, Result};
+use rtk_env::log::{Step, note};
 use rtk_labels::inventory::Placement;
 use rtk_proto::{AuthorityEvent, BridgeMode, ControlPayload, RegistrationKind};
 use rtk_types::{
@@ -584,9 +585,24 @@ pub async fn admit_offers(
             Ok(true) => admitted.push(registration),
             Ok(false) => {}
             Err(error) if !crate::bridge::transient(&error.0) => {
-                tracing::debug!(outcome = %error.0, "bridge offer refused");
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "bridge offer does not answer this attachment",
+                    space,
+                    registration,
+                    outcome = error.0
+                );
             }
             Err(error) => {
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "bridge offer waits for the next pass",
+                    space,
+                    registration,
+                    outcome = error.0
+                );
                 waits.get_or_insert(error);
             }
         }
@@ -694,7 +710,14 @@ async fn tell_unreadable(held: &Registration, bytes: &[u8]) -> Result<()> {
     }
     held.put(UNREADABLE, digest).await?;
     let (space, registration) = (held.config().space, held.config().id);
-    tracing::warn!(target: "rtk_service", %space, %registration, "the answer of the bridge cannot be read here, as when its service or this daemon runs an older version. Update both, then attach the bridge again");
+    note!(
+        Refused,
+        Step::Bridge,
+        "the answer of the bridge cannot be read here, as when its service or this daemon runs an older version; update both, then attach the bridge again",
+        space,
+        registration,
+        outcome = Outcome::Malformed
+    );
     Ok(())
 }
 

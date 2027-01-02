@@ -16,6 +16,7 @@ use crate::endpoint::Ctx;
 use crate::link_join::{self, Decision, TicketContent};
 use crate::links::{mapped, private_get, private_put};
 use crate::{BrokerClient, Endpoint, LinkRedemption, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     EnrollmentMode, EnrollmentTicket, EnrollmentTicketId, LinkApproval, TicketClaim,
     TicketPresentation,
@@ -1037,7 +1038,12 @@ impl BrokerClient {
     /// An approved redeemer of `link` waits, because of `error`: its creator is shown why.
     pub async fn note_problem(&self, link: LinkId, error: &SdkError) -> Result<()> {
         let outcome = error.outcome();
-        tracing::debug!(%link, %outcome, "link enrollment deferred");
+        note!(
+            Warn,
+            Step::Enrollment,
+            "an approved redeemer of an enrollment link waits; its creator is shown why",
+            outcome
+        );
         self.endpoint
             .run_changed(move |ctx| match ctx.tx.exists(WAITING, link.as_bytes())? {
                 true => ctx.tx.put(PROBLEM, link.as_bytes(), &outcome),
@@ -1174,7 +1180,7 @@ impl BrokerClient {
             })
             .await?;
         for (key, end, held) in refused {
-            let (link, turn, decision) = (held.declaration.link, held.turn, held.decision);
+            let (turn, decision) = (held.turn, held.decision);
             let redemption = held.redemption.statement.clone();
             let exchange = redemption.exchange().map_err(mapped)?;
             let bar = decision == Some(Decision::Refuse);
@@ -1183,7 +1189,14 @@ impl BrokerClient {
             match self.endpoint.ask_ticket(exchange, Some(end), refuse).await {
                 // Once the link ended, there is nothing to free.
                 Err(error) if self.endpoint.now() < end => {
-                    tracing::debug!(%link, outcome = %error.outcome(), "refusal deferred");
+                    note!(
+                        Warn,
+                        Step::Enrollment,
+                        "the refusal of a redeemer did not reach the server; sent again next pass",
+                        space,
+                        until = end,
+                        outcome = error.outcome()
+                    );
                     continue;
                 }
                 _ => {}

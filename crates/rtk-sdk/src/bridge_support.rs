@@ -5,6 +5,7 @@
 //! author's published consent projection. Sealed content is returned only to a caller that
 //! already holds the message (`bridge_message`). Bridges read only `message_facts` for secrets.
 use crate::{Endpoint, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_policy::ProjectionStore;
 use rtk_proto::{DerivativePolicy, Payload, SealedBody};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
@@ -1083,7 +1084,14 @@ impl Endpoint {
         }
         // A message is sent whether or not the projection can be; without it the bridge withholds.
         if !preview && let Err(error) = self.sync_bridge_consent(space, candidates.clone()).await {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "bridge consent not published before a message");
+            note!(
+                Warn,
+                Step::Bridge,
+                "bridge consent not published before a message; the bridge withholds it",
+                space,
+                bridges = candidates.len(),
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         policy.bridge_platforms = self
             .run(move |ctx| {

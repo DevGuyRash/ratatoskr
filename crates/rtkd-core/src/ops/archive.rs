@@ -1,6 +1,7 @@
 //! A space's archive (PRD §7.3, §7.9) through the local API, and the daemon's upkeep of it.
 use super::*;
 use rtk_api::dto::{ArchiveEpochView, ArchiveReadRequest, ArchiveView};
+use rtk_env::log::{Step, note};
 use std::time::Duration;
 
 pub(super) async fn dispatch(
@@ -68,7 +69,13 @@ impl DispatchContext {
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
                 if let Err(error) = runtime.endpoint().maintain_archives().await {
-                    tracing::warn!(outcome = %error.outcome(), "archive upkeep deferred");
+                    note!(
+                        Warn,
+                        Step::Archives,
+                        "archive upkeep deferred to the next pass",
+                        principal = runtime.principal(),
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

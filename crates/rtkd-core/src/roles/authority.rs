@@ -9,6 +9,7 @@ use crate::{Error, Result, supervisor::RoleContext};
 use protocol::{AuthorityFailure, MAX_FRAME, Reply, Secret, reply_frame, unframe};
 use rtk_authority::{Authority, EnrollmentBearer, RequesterKey, STORAGE_KEY};
 use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, Signed};
 use rtk_store::{
     JournalApplier, JournalHead, JournalStore, SequencerLease, SqliteJournalStore,
@@ -455,7 +456,11 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     .held_to(bounds)
     .with_agent_tickets(rules);
     let service = if separate_approval {
-        tracing::warn!("separate approval service uses software keys without HSM protection");
+        note!(
+            Warn,
+            Step::Supervisor,
+            "separate approval service uses software keys without HSM protection"
+        );
         service.with_separate_approval_service()
     } else {
         service.with_approval_signer(hsm::Hsm(org))
@@ -477,7 +482,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         loop {
             let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
             if left <= RENEWAL_NOTICE {
-                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root (`rtkd org-root renew`) and install what that prints");
+                note!(Warn, Step::Supervisor, "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root and install the result", lapses, left);
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }

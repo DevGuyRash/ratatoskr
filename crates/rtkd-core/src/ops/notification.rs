@@ -1,5 +1,6 @@
 use super::message::queued;
 use super::*;
+use rtk_env::log::{Step, note};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -364,7 +365,12 @@ async fn set_quiet_hours(
         }
         Err(error) => {
             endpoint.set_quiet_hours(hours).await.map_err(domain)?;
-            tracing::warn!(%error, "quiet hours not at the broker yet");
+            note!(
+                Warn,
+                Step::Policy,
+                "quiet hours are kept here and not at the broker yet",
+                outcome = error.outcome()
+            );
             return quiet_hours_view(operation, &runtime).await;
         }
     };
@@ -381,7 +387,12 @@ async fn set_quiet_hours(
             if endpoint.quiet_hours().await.map_err(domain)?.hours != hours {
                 return Err(domain(error));
             }
-            tracing::warn!(outcome = %error.outcome(), "quiet hours not at the broker yet");
+            note!(
+                Warn,
+                Step::Policy,
+                "quiet hours are kept here and not at the broker yet",
+                outcome = error.outcome()
+            );
         }
     }
     quiet_hours_view(operation, &runtime).await

@@ -221,10 +221,20 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
     Ok(from_store(bytes)?)
 }
 
+static DECODED: OnceLock<fn(&'static str)> = OnceLock::new();
+
+/// For a test that bounds work (§15.3): `decoded` hears the type of each record read from a store
+/// of this process. Nothing of it is logged.
+pub fn watch_decodes(decoded: fn(&'static str)) {
+    let _ = DECODED.set(decoded);
+}
+
 fn from_store<T: Serialize + DeserializeOwned>(
     bytes: &[u8],
 ) -> std::result::Result<T, rtk_codec::Error> {
-    tracing::trace!(target: "rtk_sdk::decode", record_type = std::any::type_name::<T>(), "decode record");
+    if let Some(decoded) = DECODED.get() {
+        decoded(std::any::type_name::<T>());
+    }
     rtk_codec::from_slice_with_limits(bytes, STORED)
 }
 

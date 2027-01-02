@@ -319,6 +319,8 @@ pub use removal::{Removal, RemovalCause, SignedRemoval};
 pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
+#[doc(hidden)]
+pub use store::watch_decodes;
 mod trust;
 mod verification;
 mod who;

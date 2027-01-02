@@ -6,6 +6,7 @@ use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_broker::wire::IdentitySequenced;
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, LinkApproval};
 use rtk_identity::{IdentityEvent, IdentityRecord};
 use rtk_proto::{PrincipalCredential, Signed};
@@ -394,7 +395,9 @@ impl Endpoint {
             };
             if identity.authority.key == authority.key {
                 let root = crate::trust::root(ctx, identity.credential.statement.org)?;
-                if root.certified(&identity.authority) == &authority && identity.authority != authority {
+                if root.certified(&identity.authority) == &authority
+                    && identity.authority != authority
+                {
                     authority.verify(&root, authority.issued_at)?;
                     take_on(ctx, identity.credential.clone(), &authority)?;
                     identity.authority = authority;
@@ -414,7 +417,14 @@ impl Endpoint {
                 match crate::receive::verdict(take_on(ctx, credential, &authority))? {
                     Err(outcome) if own => return Err(outcome.into()),
                     Err(outcome) => {
-                        tracing::warn!(target: "rtk_sdk", %principal, %outcome, "a member's credential under the replaced root did not check");
+                        note!(
+                            Refused,
+                            Step::Admission,
+                            "a member's credential under the replaced root did not check",
+                            principal,
+                            org = authority.org,
+                            outcome
+                        );
                     }
                     Ok(()) => {}
                 }
@@ -430,7 +440,8 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 root.vouched(certificate, decision.at.sequenced_at)?;
-                ctx.tx.put(DECISIONS, &decision_key(&decision.at), decision)?;
+                ctx.tx
+                    .put(DECISIONS, &decision_key(&decision.at), decision)?;
                 touched.insert(decision.at.principal);
             }
             crate::identity_ticket::carry_reissues(ctx, &decisions)?;

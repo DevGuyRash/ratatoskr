@@ -54,6 +54,7 @@ pub(crate) mod implementation {
     use rtk_api::dto::{SecretMount, SecretPlacement};
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
+    use rtk_env::log::{Step, note};
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
         CallResult, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
@@ -242,15 +243,15 @@ pub(crate) mod implementation {
                     Ok(()) if accounted => {
                         open.fetch_sub(1, Ordering::SeqCst);
                     }
-                    Ok(()) => rtk_env::log::note!(
+                    Ok(()) => note!(
                         Warn,
-                        rtk_env::log::Step::Tool,
+                        Step::Tool,
                         "a use of a secret could not be entered in the ledger; it is recorded as unknown",
                         outcome = Outcome::OutcomeUnknown { reason: None }
                     ),
-                    Err(error) => rtk_env::log::note!(
+                    Err(error) => note!(
                         Warn,
-                        rtk_env::log::Step::Tool,
+                        Step::Tool,
                         "how a use of a secret ended could not be recorded; it stays unknown",
                         outcome = error.outcome()
                     ),
@@ -968,9 +969,9 @@ pub(crate) mod implementation {
         let steps = match run_steps(binding, system).await {
             Ok(steps) => steps?,
             Err(error) => {
-                rtk_env::log::note!(
+                note!(
                     Info,
-                    rtk_env::log::Step::Tool,
+                    Step::Tool,
                     "the run has no request for its uses; this one asks for itself",
                     outcome = error.outcome()
                 );
@@ -1067,7 +1068,12 @@ pub(crate) mod implementation {
     /// Close a run's request. Its lease and its deadline end it otherwise.
     async fn close(steps: &rtk_sdk::Steps) {
         if let Err(error) = steps.finish().await {
-            tracing::debug!(outcome = %error.outcome(), "run request not closed");
+            note!(
+                Debug,
+                Step::Tool,
+                "run request not closed; its lease ends it",
+                outcome = error.outcome()
+            );
         }
     }
 
@@ -1589,7 +1595,7 @@ pub(crate) mod implementation {
                     ),
                 };
             }
-            tracing::warn!(target: "rtk_service", %error, "a run failed after a use of its secret began");
+            note!(Warn, Step::Tool, "a run failed after a use of its secret began; its outcome is unknown", outcome = error.outcome());
             Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
                 "a use of the secret began, and the run failed afterwards",

@@ -9,6 +9,7 @@ use rtk_adapters::briefing::{
     SecretHandleInfo, Trust,
 };
 use rtk_api::dto::TrustFloorView;
+use rtk_env::log::{Step, note};
 use rtk_policy::Constraint;
 use rtk_sdk::{InboxEntry, WokenMessage};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
@@ -231,7 +232,12 @@ pub(crate) async fn assemble(
 }
 
 fn unreadable(error: &Error) {
-    tracing::warn!(outcome = %error.outcome(), "a message could not be read for a briefing");
+    note!(
+        Warn,
+        Step::Agent,
+        "a message could not be read for a briefing and is left out",
+        outcome = error.outcome()
+    );
 }
 
 /// A constraint that arrived with `source`. The ones with words of their own are quoted: whoever
@@ -446,7 +452,13 @@ async fn secret_handles(
         // A custodian that is down withholds no message from the agent.
         Ok(_) => return (Vec::new(), 0),
         Err(error) => {
-            tracing::warn!(outcome = %error.outcome(), "secret handles are missing from a briefing");
+            note!(
+                Warn,
+                Step::Custodian,
+                "secret handles are missing from a briefing",
+                principal = runtime.principal(),
+                outcome = error.outcome()
+            );
             return (Vec::new(), 0);
         }
     };

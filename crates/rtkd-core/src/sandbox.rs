@@ -6,6 +6,7 @@
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 #[cfg(target_os = "linux")]
 use rtk_types::HasOutcome;
 use rtk_types::Outcome;
@@ -521,7 +522,16 @@ mod linux_or_unix {
                     Ok(response) => {
                         let _ = child.kill();
                         child.wait()?;
-                        tracing::warn!(target: "rtk_service", layer = %response.layer, "sandbox setup");
+                        note!(
+                            Warn,
+                            Step::CellPrepare,
+                            "sandbox setup failed before the program started",
+                            submount = response.layer.starts_with(SUBMOUNT),
+                            outcome = response
+                                .outcome
+                                .as_ref()
+                                .unwrap_or(&Outcome::CapabilityAbsent)
+                        );
                         let reason = if response.layer.starts_with(SUBMOUNT) {
                             SUBMOUNT
                         } else {

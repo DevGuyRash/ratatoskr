@@ -73,7 +73,13 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             continue;
         };
         if let Err(error) = pass(&context, &endpoint, &uses, &mut retries).await {
-            tracing::debug!(outcome = %error.outcome(), "link duties deferred");
+            note!(
+                Debug,
+                Step::Maintenance,
+                "link duties deferred to the next pass",
+                retry = TICK,
+                outcome = error.outcome()
+            );
         }
     }
 }
@@ -99,7 +105,12 @@ async fn unshorten(
 ) -> Result<()> {
     let client = endpoint.sequencer().await?;
     if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
-        tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
+        note!(
+            Debug,
+            Step::Enrollment,
+            "link enrollments deferred",
+            outcome = error.outcome()
+        );
     }
     let pending = endpoint
         .endpoint()
@@ -134,7 +145,13 @@ async fn unshorten(
         if let Err(error) = client.unshorten_link(link, &system).await {
             let delay = retry_delay(retries.get(&link).map(|(_, delay)| *delay));
             retries.insert(link, (tokio::time::Instant::now() + delay, delay));
-            tracing::debug!(outcome = %error.outcome(), "short URL cleanup deferred");
+            note!(
+                Debug,
+                Step::Extension,
+                "short URL cleanup deferred",
+                retry = delay,
+                outcome = error.outcome()
+            );
         } else {
             retries.remove(&link);
         }
@@ -207,18 +224,34 @@ async fn collect(
 ) -> Result<()> {
     for deposit in client.secret_deposits().await.map_err(domain)? {
         if let Err(error) = import(context, endpoint, client, deposit).await {
-            tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
+            note!(
+                Debug,
+                Step::Reception,
+                "secret deposit deferred",
+                outcome = error.outcome()
+            );
         }
     }
     for deposit in client.unannounced_deposits().await.map_err(domain)? {
         let handle = deposit_handle(endpoint, &deposit)?;
         if let Err(error) = secret::renew_deposit(handle, endpoint, context).await {
-            tracing::debug!(outcome = %error.outcome(), "deposit proposal not renewed");
+            note!(
+                Debug,
+                Step::Reception,
+                "deposit proposal not renewed",
+                handle,
+                outcome = error.outcome()
+            );
         }
     }
     for deposit in client.abandoned_deposits().await.map_err(domain)? {
         if let Err(error) = discard(context, endpoint, deposit).await {
-            tracing::debug!(outcome = %error.outcome(), "abandoned deposit deferred");
+            note!(
+                Debug,
+                Step::Reception,
+                "abandoned deposit deferred",
+                outcome = error.outcome()
+            );
             continue;
         }
         client.forget_deposit(deposit).await.map_err(domain)?;

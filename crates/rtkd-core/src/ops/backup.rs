@@ -9,6 +9,7 @@ use rtk_api::dto::{
     BackupManageRequest, BackupManageView, BackupOmission, BackupOmittedView, BackupReadRequest,
     BackupRestoreRequest, BackupRestoreView, BackupSpaceView, BackupView, CompletedTransfer,
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::SpaceId;
 use std::time::Duration;
@@ -230,7 +231,12 @@ pub(super) async fn recipient(
     } else if let Ok(client) = endpoint.sequencer().await
         && let Err(error) = sdk.sync_identity(&client).await
     {
-        tracing::debug!(outcome = %error.outcome(), "the identity journal was not read");
+        note!(
+            Warn,
+            Step::Journal,
+            "the identity journal was not read before a backup; the codes known here count",
+            outcome = error.outcome()
+        );
     }
     if let Some(binding) = binding {
         let binding = binding

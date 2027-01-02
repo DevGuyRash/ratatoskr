@@ -26,6 +26,7 @@ use crate::{
 };
 pub use key_source::KeySource;
 use rtk_custodian::protocol::CustodianIdentity;
+use rtk_env::log::{Step, note};
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::{CustodianClass, HasOutcome, Outcome};
@@ -142,8 +143,13 @@ fn load<T: Serialize + DeserializeOwned>(path: &Path, what: &'static str) -> Res
     rtk_codec::from_slice(&std::fs::read(path)?).map_err(Error::unreadable(what))
 }
 
-fn certificate(error: rcgen::Error) -> Error {
-    tracing::debug!(%error, "remote custodian certificate");
+fn certificate(_: rcgen::Error) -> Error {
+    note!(
+        Error,
+        Step::Tls,
+        "the remote custodian's certificate could not be made",
+        outcome = Outcome::Failed
+    );
     Error::refused(Outcome::Failed, "remote custodian certificate")
 }
 
@@ -855,7 +861,12 @@ async fn serve_on(
     }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
-    tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
+    note!(
+        Info,
+        Step::Listener,
+        "serving the custodian's use API",
+        port = host.listen.port()
+    );
     let mut seed = Zeroizing::new([0; 32]);
     rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
         .map_err(|_| Error::refused(Outcome::Failed, "entry credential"))?;

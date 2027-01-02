@@ -19,6 +19,8 @@
 //! payload. A full index backpressures the sender before its checkpoint. Only application of
 //! the journal entry makes the decision visible to sessions and downstream peers.
 
+use rtk_env::log::{Step, note};
+use rtk_types::HasOutcome;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -202,7 +204,7 @@ where
             return Ok(false);
         }
         let claimed = &entry.credential.statement;
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, waiting = kept.len(), "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change");
+        note!(Refused, Step::Admission, "a peer's revocation is not in force: no authority key this server holds for the organization proves it; kept until those keys change", principal = claimed.principal_id, org = claimed.org, waiting = kept.len(), limit = KEPT);
         Ok(true)
     })
     .await?;
@@ -210,7 +212,14 @@ where
         && turned_away.set(look).is_ok()
     {
         let claimed = &entry.credential.statement;
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation is not in force: no authority key this server holds for the organization proves it, and too many wait already; it is asked for again with every link, when those keys change and every few minutes");
+        note!(
+            Refused,
+            Step::Admission,
+            "a peer's revocation is not in force: no authority key this server holds for the organization proves it, and too many wait already; it is asked for again with every link, when those keys change and every few minutes",
+            principal = claimed.principal_id,
+            org = claimed.org,
+            limit = KEPT
+        );
     }
     Ok(())
 }
@@ -305,9 +314,11 @@ where
         Ok(kept.len() != before)
     })
     .await?;
-    tracing::info!(
-        settled = settled.len(),
-        "revocations of peers that waited here are settled"
+    note!(
+        Info,
+        Step::Admission,
+        "revocations of peers that waited here are settled",
+        settled = settled.len()
     );
     Ok(())
 }
@@ -388,7 +399,12 @@ where
             Ok(true) => settled.push(key),
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(%error, "could not apply a pending revocation; will retry")
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "a proven revocation was not applied; tried again at the next pass",
+                    outcome = error.outcome()
+                )
             }
         }
     }
@@ -466,7 +482,13 @@ pub(crate) async fn run<P, J>(
     loop {
         let changed = federation.keys_changed.notified();
         if let Err(error) = follow(&shared, &federation, peer, &mut judged).await {
-            tracing::warn!(%error, ?peer, "revocations of a peer that wait here could not all be judged; tried again soon");
+            note!(
+                Warn,
+                Step::Admission,
+                "revocations of a peer that wait here could not all be judged; tried again soon",
+                retry = RETRY,
+                outcome = error.outcome()
+            );
         }
         tokio::select! {
             () = shared.cancel.cancelled() => return,
@@ -490,7 +512,12 @@ where
             Ok(0) if !grows => return,
             Ok(_) => {}
             Err(error) => {
-                tracing::warn!(%error, "proven revocations of peers could not all be applied; tried again soon");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "proven revocations of peers could not all be applied; tried again soon",
+                    outcome = error.outcome()
+                );
             }
         }
         tokio::select! {

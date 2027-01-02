@@ -7,6 +7,7 @@
 //! objection window; a key binding or revocation goes to the principal's identity journal; a
 //! device-key rotation goes to every space of the device and to the journal.
 
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     AnnouncementSigner, IdentityRecord, LinkApproval, RecoveryAnnouncement, RecoveryEventKind,
     RecoveryState,
@@ -312,7 +313,14 @@ impl Endpoint {
                 Ok(spaces) => leaving.extend(spaces.into_iter().map(|space| (space, *device))),
                 // It keeps none of the others in.
                 Err(error) => {
-                    tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "a lost device was not revoked");
+                    note!(
+                        Error,
+                        Step::Admission,
+                        "a lost device was not revoked; the others go on",
+                        device,
+                        lost = lost.len(),
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                     refused.get_or_insert(error);
                 }
             }

@@ -7,6 +7,7 @@
 use super::{Layout, upkeep::WITNESSED};
 use crate::{Error, Result, ops::domain};
 use rtk_broker::place::{self, Copied, Held, Move};
+use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -134,13 +135,23 @@ pub fn require_original(state: &Path) -> Result<bool> {
     match layout.standing()? {
         Standing::Whole => Ok(true),
         Standing::Moved(moved) => {
-            tracing::error!(to = %moved.to.display(), "this server was moved by a final backup");
+            note!(
+                Error,
+                Step::Policy,
+                "this server was moved by a final backup and does not start here",
+                development_detail = moved.to.display().to_string()
+            );
             refused(
                 "this server was moved by a final backup: its operator is where that was restored",
             )
         }
         Standing::Copy(why) => {
-            tracing::error!(%why, "this is a copy of a server's operator");
+            note!(
+                Error,
+                Step::Policy,
+                "this is a copy of a server's operator and does not start",
+                development_detail = why.to_string()
+            );
             refused(
                 "this is a copy of a server's operator, and a second one would act for the organization with what it knew when it was copied: run the server itself",
             )
@@ -230,7 +241,12 @@ impl Drop for Working {
 }
 
 fn in_the_way(path: &Path) -> Error {
-    tracing::error!(path = %path.display(), "this is in the way and may hold something that is nowhere else");
+    note!(
+        Error,
+        Step::Storage,
+        "what lies in the way of a new directory may be nowhere else, so it stays",
+        development_detail = path.display().to_string()
+    );
     Error::refused(
         Outcome::PolicyDenied,
         "beside the new directory lies something of the same name with .partial after it, and this command did not make it: finish what began it, or move it away",
@@ -440,7 +456,12 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
         }
         Standing::Moved(moved) => return Err(moved_away(moved)),
         Standing::Copy(why) if last => {
-            tracing::error!(%why, "this is a copy of a server");
+            note!(
+                Error,
+                Step::Policy,
+                "a copy of a server cannot be moved as the whole one",
+                development_detail = why.to_string()
+            );
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "this is a copy of a server and may miss what happened since, so it cannot be moved as the whole one: `rtkd server check` says what it is",
@@ -493,7 +514,12 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
 }
 
 fn moved_away(moved: &Move) -> Error {
-    tracing::error!(to = %moved.to.display(), "this server was moved");
+    note!(
+        Error,
+        Step::Policy,
+        "this server was moved by a final backup",
+        development_detail = moved.to.display().to_string()
+    );
     Error::refused(
         Outcome::PolicyDenied,
         "this server was moved by a final backup; run it where that was restored",
@@ -602,7 +628,13 @@ fn copy(from: &Path, to: &Path, omit: Option<&Path>, without: &dyn Fn(&str) -> b
 /// One transaction's view of a database that may be in use.
 pub(super) fn copy_database(from: &Path, to: &Path) -> Result<()> {
     let failed = |error: rusqlite::Error| {
-        tracing::error!(%error, "a database could not be copied");
+        note!(
+            Error,
+            Step::Storage,
+            "a database could not be copied",
+            outcome = Outcome::Failed,
+            development_detail = rtk_env::log::causes(&error)
+        );
         Error::refused(Outcome::Failed, "database copy")
     };
     let path = to
@@ -684,7 +716,16 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
                     rtk_crypto::private_fs::sync_directory(&source.root)?;
                     Restored::Whole
                 } else if unused.try_exists()? {
-                    tracing::error!(?taking, "the backup cannot be marked as used");
+                    note!(
+                        Error,
+                        Step::Storage,
+                        "the backup cannot be marked as used",
+                        os_error = taking
+                            .as_ref()
+                            .err()
+                            .and_then(std::io::Error::raw_os_error)
+                            .unwrap_or_default()
+                    );
                     Restored::Unmarked
                 } else {
                     Restored::Copy

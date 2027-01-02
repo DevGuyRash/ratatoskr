@@ -2,6 +2,7 @@
 use super::{Delivery, Gate, verify, waits};
 use crate::{Endpoint, KtSource, Result, SdkError, SealedLocal, SecretGift, SecretStanding};
 use rtk_custodian::protocol::{CustodianIdentity, GateAnswer, GateCall};
+use rtk_env::log::{Step, note};
 use rtk_policy::CapabilityIssuer;
 use rtk_types::{HasOutcome, Outcome, SecretHandleId, SpaceId};
 
@@ -138,7 +139,14 @@ impl Endpoint {
             {
                 Ok(()) => {
                     if let Err(error) = self.secret_accepted(given).await {
-                        tracing::warn!(target:"rtk_sdk", %error, "gateway secret receipt waits");
+                        note!(
+                            Warn,
+                            Step::Reception,
+                            "receipt for an admitted secret waits for the next pass",
+                            space = message.space,
+                            handle = gift.handle,
+                            outcome = error.outcome()
+                        );
                     }
                     continue;
                 }

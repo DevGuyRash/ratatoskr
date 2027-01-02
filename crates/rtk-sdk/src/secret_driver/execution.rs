@@ -11,6 +11,7 @@ use rtk_custodian::{
     CellKind,
     protocol::{GateAnswer, GateCall, UseAnswer},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{UseEffect, UseRequest, UseResult};
 use rtk_secrets::{
     budget::BudgetMode,
@@ -96,7 +97,15 @@ impl Endpoint {
             )
             .await
             {
-                tracing::warn!(outcome = %failure.outcome(), "could not record gateway use refusal");
+                note!(
+                    Error,
+                    Step::Gateway,
+                    "a refused gateway use is missing from the record",
+                    space = delivery.space(),
+                    handle,
+                    request = input.request,
+                    outcome = failure.outcome()
+                );
             }
         };
         let Some(clause) = delivery

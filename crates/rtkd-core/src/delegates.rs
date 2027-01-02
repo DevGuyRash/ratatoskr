@@ -4,6 +4,7 @@
 //! the sandbox is D1 and reaches the daemon only through a listener inside that sandbox. Every
 //! other one is D2.
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::DispatchContext};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{DelegateEnd, LocalDelegate};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 use rtk_webhooks::http_signatures::{HolderKey, Policy, Proof, ReplayCache, Request, sign, verify};
@@ -284,11 +285,26 @@ impl Delegates {
         self.0.tokens.revoke(live.token);
         locked(&self.0.live).remove(&live.token);
         live.ended.cancel();
+        note!(
+            Info,
+            Step::Operator,
+            "a delegate ended and can do nothing more",
+            delegate = live.delegate.principal,
+            expired = matches!(reason, DelegateEnd::Expired),
+            revoked = matches!(reason, DelegateEnd::Revoked),
+            halted = matches!(reason, DelegateEnd::Halted)
+        );
         if let Some(file) = &live.credential_file
             && let Err(error) = std::fs::remove_file(file)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(delegate = %live.delegate.principal, %error, "credential file of an ended delegate remains");
+            note!(
+                Warn,
+                Step::Storage,
+                "credential file of an ended delegate remains",
+                delegate = live.delegate.principal,
+                os_error = error.raw_os_error().unwrap_or_default()
+            );
         }
         live.endpoint
             .endpoint()
@@ -630,7 +646,13 @@ impl Delegates {
 
     async fn record(&self, live: &Live, reason: DelegateEnd) {
         if let Err(error) = self.end(live, reason).await {
-            tracing::warn!(delegate = %live.delegate.principal, outcome = %error.outcome(), "end of a delegate not recorded");
+            note!(
+                Warn,
+                Step::Operator,
+                "end of a delegate not recorded",
+                delegate = live.delegate.principal,
+                outcome = error.outcome()
+            );
         }
     }
 }
@@ -816,7 +838,12 @@ impl Delegates {
                 delegates.record(&live, reason).await;
             }
             if program.stop().await.is_err() {
-                tracing::warn!(delegate = %live.delegate.principal, "delegate process did not stop cleanly");
+                note!(
+                    Warn,
+                    Step::Process,
+                    "delegate process did not stop cleanly",
+                    delegate = live.delegate.principal
+                );
             }
             live.gone.cancel();
         });
