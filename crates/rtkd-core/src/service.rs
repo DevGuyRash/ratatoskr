@@ -123,7 +123,8 @@ fn read_served(
             rtk_env::log::note!(
                 Refused,
                 rtk_env::log::Step::Process,
-                "cannot determine whether a service started, preserving the installation"
+                "cannot determine whether a service started, preserving the installation",
+                read_failed = read.is_err()
             );
             read?;
             return Err(Error::malformed("service start marker"));

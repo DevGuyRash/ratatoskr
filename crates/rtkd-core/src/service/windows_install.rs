@@ -802,7 +802,9 @@ fn go_back(
                 rtk_env::log::note!(
                     Change,
                     rtk_env::log::Step::Process,
-                    "removed a replacement for a previously missing installation file"
+                    "removed a replacement for a previously missing installation file",
+                    from = true,
+                    to = false
                 );
             }
         }

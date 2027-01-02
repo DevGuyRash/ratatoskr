@@ -235,7 +235,9 @@ fn remember(
         rtk_env::log::note!(
             Change,
             rtk_env::log::Step::Broker,
-            "stored the current signature on the operator statement"
+            "stored the current signature on the operator statement",
+            from = false,
+            to = true
         );
     }
     Ok(made)

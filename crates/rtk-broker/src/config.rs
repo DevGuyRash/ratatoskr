@@ -123,7 +123,8 @@ impl BrokerConfig {
             rtk_env::log::note!(
                 Refused,
                 rtk_env::log::Step::Broker,
-                "the configured journals changed while waiting for the broker lock"
+                "the configured journals changed while waiting for the broker lock",
+                object_store = self.journal.object_store.is_some()
             );
             return Err(BrokerError::Config(
                 "the journals changed, restart with the current configuration".into(),

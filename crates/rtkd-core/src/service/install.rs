@@ -1363,7 +1363,9 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt, back: &BTreeSet<Service
                 rtk_env::log::note!(
                     Change,
                     rtk_env::log::Step::Process,
-                    "removed a replacement for a previously missing installation file"
+                    "removed a replacement for a previously missing installation file",
+                    from = true,
+                    to = false
                 );
             }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}

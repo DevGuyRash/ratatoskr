@@ -1737,6 +1737,8 @@ pub(crate) fn apply_sequenced(
                     Change,
                     rtk_env::log::Step::Message,
                     "conditional register write rests on an unseen base",
+                    from = false,
+                    to = true,
                     space = record.space,
                     seq = message.seq
                 );
