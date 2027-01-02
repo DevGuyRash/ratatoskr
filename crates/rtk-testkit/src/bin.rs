@@ -161,9 +161,14 @@ fn build(package: &str, bin: &str, features: &[&str], development: bool) -> Path
 fn test_root() -> &'static Path {
     static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
+        // A proof that runs in a guest has its program outside any Cargo target directory.
+        let beside = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Layout::of_exe(&exe))
+            .map_or_else(std::env::temp_dir, |layout| layout.profile_dir);
         let root = tempfile::Builder::new()
             .prefix("rtk-test-run-")
-            .tempdir_in(Layout::of_current_exe().profile_dir)
+            .tempdir_in(beside)
             .expect("test binary directory")
             .keep();
         let logs = root.join("diagnostics");
