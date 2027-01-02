@@ -169,7 +169,7 @@ async fn a_custodian_that_can_name_nothing_goes_on_serving() {
     }
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("state");
-    rtk_ipc::ensure_secure_socket_dir(&state.join("custodian")).unwrap();
+    rtk_ipc::ensure_secure_socket_dir(state.join("custodian")).unwrap();
     let runtime = directory.path().join("runtime");
     rtk_ipc::ensure_secure_socket_dir(&runtime).unwrap();
     let (near, far) = UnixStream::pair().unwrap();
