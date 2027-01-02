@@ -36,6 +36,7 @@ rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
+rtk-ipc.workspace = true
 rtk-policy.workspace = true
 rtk-retention.workspace = true
 rtk-wake.workspace = true

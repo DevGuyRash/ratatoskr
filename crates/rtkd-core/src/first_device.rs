@@ -551,7 +551,7 @@ async fn authenticate(
     let mut servers = tokio::task::JoinSet::new();
     for listener in listeners {
         let router = router.clone();
-        servers.spawn(async move { axum::serve(listener, router).await });
+        servers.spawn(async move { serve_page(listener, router).await });
     }
     let answer = tokio::select! {
         _ = servers.join_next() => {
@@ -574,11 +574,15 @@ async fn authenticate(
     }
 }
 
+async fn serve_page(listener: rtk_ipc::Listening, router: Router) -> std::io::Result<()> {
+    axum::serve(listener.socket, router).await
+}
+
 /// Listen on every loopback address a browser may try for `localhost`, so that no other account of
 /// this computer receives the page's address on the one left out.
-async fn listen() -> std::io::Result<Vec<tokio::net::TcpListener>> {
-    let first = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT)).await?;
-    match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, PORT)).await {
+async fn listen() -> std::io::Result<Vec<rtk_ipc::Listening>> {
+    let first = rtk_ipc::listen((std::net::Ipv4Addr::LOCALHOST, PORT).into()).await?;
+    match rtk_ipc::listen((std::net::Ipv6Addr::LOCALHOST, PORT).into()).await {
         Ok(second) => Ok(vec![first, second]),
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(error),
         // This computer has no IPv6.

@@ -12,7 +12,6 @@ use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorState
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{CapabilityId, DurationMs, Timestamp};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -743,12 +742,10 @@ where
         };
         // Bind both listeners before launching tasks, so a bind failure leaves nothing
         // running. Failures after task startup cancel and await the tracked tasks.
-        let listener = TcpListener::bind(self.listen)
+        let listener = rtk_ipc::listen(self.listen)
             .await
             .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let local_addr = listener.address;
         let (mut peer_listener, federation_addr) = match &federation {
             Some(federation) => {
                 let (listener, addr) = crate::federation::bind(federation).await?;

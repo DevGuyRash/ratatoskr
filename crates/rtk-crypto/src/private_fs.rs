@@ -134,7 +134,8 @@ fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
 
 #[cfg(windows)]
 pub use windows::{
-    check_directory, check_file, check_parent, directory, lock_file, open, restrict_empty_directory,
+    CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container,
+    lock_file, network_capabilities, open, restrict_empty_directory,
 };
 
 #[cfg(windows)]
@@ -152,8 +153,62 @@ mod windows {
         READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
 
+    /// Every AppContainer. An installed service's account runs one container and nothing else in
+    /// any, and an access needs the account and the container both.
+    pub const CONTAINERS: &str = "S-1-15-2-1";
+
     fn deny() -> io::Error {
         io::ErrorKind::PermissionDenied.into()
+    }
+
+    /// Whether this process runs in an AppContainer, by its own token. One that cannot tell is not
+    /// said to be in one.
+    pub fn in_container() -> bool {
+        static OBSERVED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            use win_custody::{Process, ProcessAccess};
+            Process::open(std::process::id(), ProcessAccess::QueryLimited)
+                .and_then(|own| own.is_app_container())
+                .unwrap_or(false)
+        });
+        *OBSERVED
+    }
+
+    /// Network capabilities actually present, as distinct from the launch request.
+    pub fn network_capabilities() -> io::Result<Vec<&'static str>> {
+        use win_custody::{Process, ProcessAccess};
+        let own = Process::open(std::process::id(), ProcessAccess::QueryLimited)?;
+        let mut held = Vec::new();
+        for name in [
+            "internetClient",
+            "privateNetworkClientServer",
+            "internetClientServer",
+        ] {
+            if own.has_capability(name)? {
+                held.push(name);
+            }
+        }
+        Ok(held)
+    }
+
+    /// The one name of the object at `path`. A container may be refused the directories and the
+    /// volume names above its own: there the path has to be the plain one already, and no link.
+    pub fn canonical(path: impl AsRef<Path>) -> io::Result<std::path::PathBuf> {
+        let path = path.as_ref();
+        match path.canonicalize() {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && in_container() => {
+                let path = std::path::absolute(path)?;
+                if path.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(deny());
+                }
+                let text = path.to_str().ok_or_else(deny)?;
+                Ok(if text.starts_with(r"\\") {
+                    path
+                } else {
+                    format!(r"\\?\{text}").into()
+                })
+            }
+            result => result,
+        }
     }
 
     // Windows can assign BUILTIN\Administrators as a new object's owner
@@ -245,21 +300,28 @@ mod windows {
             SecurityInformation::Owner | SecurityInformation::Dacl,
         )?;
         let list = policy.dacl().ok_or_else(deny)?;
-        if policy.owner() != Some(&*user) || list.len() != 1 {
+        // This account, and in a container the containers too.
+        let mut allowed = vec![user.clone()];
+        if in_container() {
+            allowed.push(CONTAINERS.parse()?);
+        }
+        if policy.owner() != Some(&*user) || list.len() as usize != allowed.len() {
             return Err(deny());
         }
-        let ace = list.get_ace(0).ok_or_else(deny)?;
-        if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE
-            || ace.sid() != Some(&*user)
-            || directory
-                && (!ace
-                    .flags()
-                    .contains(AceFlags::ObjectInherit | AceFlags::ContainerInherit)
-                    || ace
+        for (place, sid) in (0..).zip(&allowed) {
+            let ace = list.get_ace(place).ok_or_else(deny)?;
+            if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE
+                || ace.sid() != Some(&**sid)
+                || directory
+                    && (!ace
                         .flags()
-                        .intersects(AceFlags::InheritOnly | AceFlags::NoPropagateInherit))
-        {
-            return Err(deny());
+                        .contains(AceFlags::ObjectInherit | AceFlags::ContainerInherit)
+                        || ace
+                            .flags()
+                            .intersects(AceFlags::InheritOnly | AceFlags::NoPropagateInherit))
+            {
+                return Err(deny());
+            }
         }
         Ok(())
     }
@@ -318,7 +380,13 @@ mod windows {
         let sid = ConvertSidToStringSid(&user)?
             .into_string()
             .map_err(|_| deny())?;
-        let policy: LocalBox<SecurityDescriptor> = format!("D:P(A;OICI;FA;;;{sid})").parse()?;
+        let container = if in_container() {
+            format!("(A;OICI;FA;;;{CONTAINERS})")
+        } else {
+            String::new()
+        };
+        let policy: LocalBox<SecurityDescriptor> =
+            format!("D:P(A;OICI;FA;;;{sid}){container}").parse()?;
         let acl = policy.dacl().ok_or_else(deny)?;
         SetSecurityInfo(
             &mut file,

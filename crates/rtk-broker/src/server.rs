@@ -45,7 +45,6 @@ use rtk_proto::{
 };
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::Outcome;
-use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -106,7 +105,7 @@ impl<P, J> Server<P, J> {
 }
 
 /// Accept connections until the broker shuts down.
-pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: TcpListener)
+pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: rtk_ipc::Listening)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -115,7 +114,7 @@ where
     let permits = Arc::new(Semaphore::new(shared.limits.max_connections));
     loop {
         let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+            accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => break,
         };
         let Ok((tcp, peer)) = accepted else {

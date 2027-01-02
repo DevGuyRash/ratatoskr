@@ -981,6 +981,8 @@ enum Command {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
     pub identity: CustodianIdentity,
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
     /// Its word that no agent reaches the session of the person who decides here, where an
@@ -2178,6 +2180,7 @@ impl RemoteCustodian {
     async fn describe(&self) -> Result<CustodianInfo> {
         let seen = self.exchange(GateCall::Conformance).await?.1;
         Ok(CustodianInfo {
+            service_confinement: None,
             identity: seen.identity,
             conformance: seen.statement,
             // Where the agents of this computer are is nothing another one can see.
@@ -2409,6 +2412,7 @@ async fn open_role(
 
 fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
     Ok(CustodianInfo {
+        service_confinement: rtk_ipc::service_confinement(),
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
         apart: None,

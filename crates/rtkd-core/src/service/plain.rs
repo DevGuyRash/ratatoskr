@@ -178,7 +178,7 @@ pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Re
 /// Make the directory `path` with this mode and owner. Its parent may belong to a service, which
 /// must not have root change something else, so only what was opened is changed, and only if it was
 /// root's or the owner's.
-fn directory(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> Result<()> {
+pub(super) fn directory(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> Result<()> {
     let made = match fs::create_dir(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,

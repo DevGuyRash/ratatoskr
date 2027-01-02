@@ -160,7 +160,7 @@ impl<G: Gate + 'static> Callback<G> {
         let path = config.path()?;
         let tls = Arc::new(RwLock::new(config.listener.tls()?));
         let receiver = Arc::new(RwLock::new(None));
-        let listener = tokio::net::TcpListener::bind(config.listener.listen).await?;
+        let listener = rtk_ipc::listen(config.listener.listen).await?;
         let router = Router::new()
             .route(&path, post(deliver::<G>))
             .route(

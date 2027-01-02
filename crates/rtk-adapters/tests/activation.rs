@@ -59,7 +59,7 @@ impl Fixture {
             command: vec![self.sh.display().to_string(), "-c".into(), script.into()]
                 .try_into()
                 .unwrap(),
-            workspace: self.state.path().to_owned(),
+            workspace: Some(self.state.path().to_owned()),
             confined: false,
             limit_ms: WAIT.as_millis() as u64,
             environment: Environment(vec![("PATH".into(), std::env::var("PATH").unwrap())]),

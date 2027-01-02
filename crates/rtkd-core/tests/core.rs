@@ -378,6 +378,17 @@ fn loopback_is_opt_in_and_requires_token_numeric_host_and_allowlisted_origin() {
 fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
     assert_eq!(PLATFORM_TABLE.len(), 15);
     for row in PLATFORM_TABLE {
+        match (row.platform, row.install) {
+            (Platform::MacOs, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("App Sandbox"));
+                assert_eq!(row.sandbox, Some("macos-virtualization-linux-vm"));
+            }
+            (Platform::Windows, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("AppContainer"));
+                assert_eq!(row.sandbox, Some("windows-wsl-linux-vm"));
+            }
+            _ => assert_eq!(row.service_confinement, None),
+        }
         let mut host = HostProbe::unsupported(row.platform);
         // Advertised/probed facilities never establish that this agent was actually confined.
         host.sandbox.complete_construction = true;
@@ -612,12 +623,12 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         operator: "operator-account".into(),
     };
     assert_eq!(
-        SystemInstall::launchd(&request(true))
+        SystemInstall::launchd(&request(true), false)
             .unwrap_err()
             .outcome(),
         Outcome::CapabilityAbsent
     );
-    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false))
+    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false), false)
         .unwrap()
         .files
         .into_iter()
@@ -678,6 +689,67 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
         }
+    }
+}
+
+/// A build with signed starters has launchd start each account's own one, with the same arguments.
+/// What the starters are signed with opens a service nothing of another, nor of its custodian's.
+#[cfg(unix)]
+#[test]
+fn sandboxed_launchd_services_start_by_their_own_signed_program_and_reach_only_their_own_files() {
+    let request = SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: Service::all()
+            .filter(|service| {
+                cfg!(feature = "voice") || *service != Service::Bridge(BridgePlatform::Voice)
+            })
+            .collect(),
+        cells: false,
+        launcher: true,
+        operator: "operator-account".into(),
+    };
+    let unconfined = SystemInstall::launchd(&request, false).unwrap().files;
+    let sandboxed = SystemInstall::launchd(&request, true).unwrap().files;
+    for (before, after) in unconfined.iter().zip(&sandboxed) {
+        assert_eq!(before.relative_path, after.relative_path);
+        let Some(service) = before.service else {
+            assert_eq!(
+                before, after,
+                "the launcher and the operator's starter stay outside"
+            );
+            continue;
+        };
+        let started = service.sandbox_starters().iter().any(|starter| {
+            let of = |program: &str| {
+                format!(
+                    "<array><string>/opt/ratatoskr/{}/{program}</string>",
+                    service.name()
+                )
+            };
+            after.text.contains(&format!(
+                "<key>UserName</key><string>{}</string>",
+                starter.account
+            )) && after.text.replace(&of(&starter.account), &of("rtkd")) == before.text
+                && before.text != after.text
+        });
+        assert!(started, "{}", after.text);
+    }
+    for service in Service::all() {
+        let [own, custodian] = service.sandbox_starters();
+        for (starter, other) in [(&own, &custodian), (&custodian, &own)] {
+            let text = &starter.entitlements;
+            assert!(text.contains("<key>com.apple.security.app-sandbox</key><true/>"));
+            let (_, writes) = text.split_once("absolute-path.read-write</key>").unwrap();
+            let state = |account: &str| format!("<string>/private/var/lib/{account}/</string>");
+            assert!(writes.contains(&state(&starter.account)));
+            assert!(!writes.contains(&state(&other.account)));
+            assert!(starter.information.contains(&format!(
+                "<string>org.ratatoskr.{}</string>",
+                starter.account
+            )));
+        }
+        let keys = format!("/private/var/lib/{}/", own.account);
+        assert!(!custodian.entitlements.contains(&keys));
     }
 }
 
@@ -838,7 +910,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
         assert!(unit.contains("credentials/gateway.link"));
         assert!(!unit.contains("credentials/endpoint."));
     }
-    let launch = SystemInstall::launchd(&request).unwrap();
+    let launch = SystemInstall::launchd(&request, false).unwrap();
     for (name, user) in [
         ("rtkd-gateway", "rtk-gateway"),
         ("rtkd-custodian-gateway", "rtk-custodian-gateway"),

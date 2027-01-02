@@ -24,6 +24,12 @@ const WAIT: Duration = Duration::from_secs(180);
 /// What launchd let every account do on the Macs this ran on. It interrupts a service and reads
 /// nothing, so it is the one attempt that may succeed, and the others are made again after it.
 const RESTART: &str = "restart it";
+/// Whether the `rtkd` under test was built with the services' signed starters
+/// (`packaging/macos/sign-services.sh`).
+const SANDBOXED: bool = match option_env!("RTK_MACOS_SERVICES") {
+    Some(directory) => !directory.is_empty(),
+    None => false,
+};
 const PRIVATE: [&str; 4] = [
     "/var/lib/rtk-endpoint",
     "/var/lib/rtk-custodian-endpoint",
@@ -1024,6 +1030,31 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.step("an interrupted installation is finished by the next run, each service under a role account of its own");
 
     let principal = proof.up();
+    let status = result(proof.endpoint(&["daemon", "status"]));
+    for field in ["service_confinement", "custodian_confinement"] {
+        let observed = status[field].as_str().unwrap();
+        let expected = if SANDBOXED {
+            "App Sandbox. This process was refused"
+        } else {
+            "Not confined."
+        };
+        assert!(observed.starts_with(expected), "{field}: {observed}");
+    }
+    for (label, name) in [
+        (&custodian, "rtk-custodian-endpoint"),
+        (&endpoint, "rtk-endpoint"),
+    ] {
+        let program = Service::Endpoint.directory().join(name);
+        assert_eq!(program.exists(), SANDBOXED, "{}", program.display());
+        // Whatever starts it, the process is the installed release itself.
+        let runs = tool("/bin/ps", &["-o", "comm=", "-p", &pid(label)]);
+        assert_eq!(runs.trim(), "/opt/ratatoskr/endpoint/rtkd");
+    }
+    proof.step(if SANDBOXED {
+        "the endpoint and its custodian run in the App Sandbox of their signed starters, and the status says what was refused them"
+    } else {
+        "a build without signed starters installs as before, and its status says that the services are not confined"
+    });
     proof.stays_sc3("conformance record");
     refused(
         &proof.rtk(OTHER, &["--service", "endpoint", "daemon", "status"]),
@@ -1038,6 +1069,15 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     assert_eq!(proof.up(), principal);
     proof.earns_sc2();
     proof.step("SC-2 is reported once the release signers recorded the proof of this build and the key log carries the statement");
+
+    let listed = Service::Endpoint.configured("agents", "toml");
+    crate::listed_agent::check(&|arguments| proof.endpoint(arguments), &listed, &|| {
+        let target = format!("system/{endpoint}");
+        tool("/bin/launchctl", &["kickstart", "-k", &target]);
+        assert_eq!(proof.up(), principal);
+    });
+    proof.earns_sc2();
+    proof.step("the administrator names what the service starts for its agent: a folder of this computer or an unconfined start is refused, and a list that changed starts nothing");
 
     // ---- A secret ----
     proof.link_device();
@@ -1254,6 +1294,15 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     );
     assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
     assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
+    for service in [Service::Endpoint, Service::Gateway] {
+        for name in [service.user(), service.custody_account()] {
+            assert_eq!(
+                service.directory().join(&name).exists(),
+                SANDBOXED,
+                "{name}"
+            );
+        }
+    }
     assert_eq!(proof.up(), principal);
     proof.earns_sc2();
     let own = rtkd_core::service::own_installer().unwrap();

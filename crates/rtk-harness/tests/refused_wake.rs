@@ -142,7 +142,7 @@ async fn activate(
             ]
             .try_into()
             .unwrap(),
-            workspace: workspace.path().to_owned(),
+            workspace: Some(workspace.path().to_owned()),
             confined: false,
             limit_ms: 10_000,
             environment: Environment(vec![(role.into(), "agent".into())]),

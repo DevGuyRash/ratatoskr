@@ -45,8 +45,8 @@ async fn authorize(
     nonce: &str,
     verifier: &str,
 ) -> Result<(String, Zeroizing<String>)> {
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let host = listener.local_addr()?.to_string();
+    let listener = rtk_ipc::listen((std::net::Ipv4Addr::LOCALHOST, 0).into()).await?;
+    let host = listener.address.to_string();
     let redirect = format!("http://{host}/oidc");
     let state = random();
     let mut url = url::Url::parse(&provider.authorization_endpoint).map_err(|_| disabled())?;
@@ -104,7 +104,7 @@ async fn authorize(
         "{NOTICE}\nUse your own browser on this computer. Check the organization's sign-in address before continuing. Never forward this URL. If the page does not load, stop with Ctrl-C and try again.\nSign in here: {url}"
     );
     let mut servers = tokio::task::JoinSet::new();
-    servers.spawn(async move { axum::serve(listener, router).await });
+    servers.spawn(async move { axum::serve(listener.socket, router).await });
     let code = tokio::select! {
         _ = servers.join_next() => return Err(unavailable()),
         result = tokio::time::timeout(Duration::from_millis(WINDOW.as_millis()),received.recv()) => result.ok().flatten().ok_or_else(unavailable)?,

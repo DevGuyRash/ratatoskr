@@ -22,7 +22,6 @@ use std::{
     path::Path as FsPath,
     sync::{Arc, Mutex},
 };
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -563,7 +562,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
         .await
         .map_err(domain)??;
     let tls = rtk_net::tls::server_config(&tls, None, clock.clone()).map_err(domain)?;
-    let listener = TcpListener::bind(configuration.listen).await?;
+    let listener = rtk_ipc::listen(configuration.listen).await?;
     let shared = Shared {
         state: Arc::new(Mutex::new(state)),
         pool,

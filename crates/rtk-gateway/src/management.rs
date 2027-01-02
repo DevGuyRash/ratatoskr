@@ -309,6 +309,7 @@ pub(crate) async fn view(gateway: &Gateway) -> Result<serde_json::Value> {
         closed.extend(closed_authors(gateway, space).await?);
     }
     serde_json::to_value(dto::GatewayView {
+        service_confinement: rtk_sdk::services::ipc::service_confinement(),
         principal: gateway.principal,
         operator: gateway.declaration.operator.to_string(),
         infrastructure: gateway.declaration.infrastructure.to_string(),

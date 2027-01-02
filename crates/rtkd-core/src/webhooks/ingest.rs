@@ -267,7 +267,7 @@ impl<G: Gate + 'static> Listener<G> {
         };
         let config = ingest.listener;
         let tls = Arc::new(RwLock::new(config.tls()?));
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
+        let listener = rtk_ipc::listen(config.listen).await?;
         let serving = Arc::new(Serving {
             context: context.clone(),
             gate: gate.clone(),

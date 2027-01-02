@@ -594,6 +594,19 @@ impl Installation {
                 "this process is not running the installed executable",
             ));
         }
+        // Where the installation has a starter for this account, the sandbox it gave must be there.
+        #[cfg(target_os = "macos")]
+        if let Some(service) = self.service
+            && !rtk_ipc::observe_service_sandbox()
+            && self
+                .receipt
+                .files
+                .contains_key(&service.directory().join(service.user()))
+        {
+            return Err(Error::absent(
+                "the App Sandbox this service was installed with is not in force",
+            ));
+        }
         Ok(())
     }
 

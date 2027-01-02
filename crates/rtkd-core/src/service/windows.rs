@@ -7,6 +7,8 @@
 //! can open, under that account's data protection, and its one pipe admits only its client.
 use super::{CONSTRUCTION, Service, windows_acl as acl};
 use crate::{Error, Result, process::file_digest};
+use rtk_crypto::private_fs::{canonical, in_container};
+use rtk_env::log::{Step, note};
 use rtk_kt::ReleaseSignerSet;
 use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::Outcome;
@@ -185,7 +187,7 @@ impl Service {
     }
     /// The service whose private state `directory` is.
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
-        let same = |state: PathBuf| state.canonicalize().is_ok_and(|state| state == directory);
+        let same = |state: PathBuf| canonical(state).is_ok_and(|state| state == directory);
         Self::all().find(|service| same(service.state()) || same(service.custodian_state()))
     }
     /// Its file of the administrator's configuration.
@@ -380,6 +382,11 @@ impl Installation {
     fn read(service: Option<Service>) -> Result<Self> {
         let receipt = read_receipt()?
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "no system installation"))?;
+        for installed in receipt.services()? {
+            for unit in [installed.user(), installed.custodian_user()] {
+                rtk_ipc::contained(&service_account(&unit)?, &unit, &service_directory(&unit));
+            }
+        }
         let build = receipt
             .files
             .get(&service.map_or_else(executable, Service::program))
@@ -556,9 +563,12 @@ impl Installation {
 
     /// Whether this process runs the installed executable, which only administrators can replace.
     pub fn verify_self(&self) -> Result<()> {
-        let own = crate::process::program()?.canonicalize()?;
+        if self.service.is_some() && !in_container() {
+            return Err(Error::absent("the service requires an AppContainer token"));
+        }
+        let own = canonical(crate::process::program()?)?;
         let installed = self.service.map_or_else(executable, Service::program);
-        if own != installed.canonicalize()? || file_digest(File::open(own)?)? != self.build {
+        if own != canonical(installed)? || file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",
             ));
@@ -672,12 +682,9 @@ pub(super) fn record_file(path: &Path) -> Result<Option<Vec<u8>>> {
 /// The installed service whose state is `state` and whose remote broker the administrator set:
 /// [`adopt`] writes that over the service's own at every start.
 pub fn administered(state: &Path) -> Result<Option<Service>> {
-    let state = state.canonicalize()?;
+    let state = canonical(state)?;
     for service in Service::all() {
-        if service
-            .state()
-            .canonicalize()
-            .is_ok_and(|held| held == state)
+        if canonical(service.state()).is_ok_and(|held| held == state)
             && service.configured("broker", "rce").try_exists()?
         {
             return Ok(Some(service));
@@ -788,6 +795,36 @@ pub fn run_as_service(
     service: Option<Service>,
     body: impl FnOnce() -> Result<()> + Send + 'static,
 ) -> Result<()> {
+    if let Some(role) = service {
+        if in_container() {
+            if service_account(&name)? != rtk_ipc::current_account()? {
+                return Err(Error::denied("wrong account for the contained service"));
+            }
+            let _ = SERVING.set(role);
+            std::thread::Builder::new()
+                .name("service-stop".into())
+                .spawn(|| {
+                    let _ = std::io::stdin().read_exact(&mut [0]);
+                    STOP.cancel();
+                })?;
+            let result = body();
+            if let Err(error) = &result {
+                let _ =
+                    crate::kept_small::add(&service_directory(&name).join("service.log"), error);
+            }
+            return result;
+        }
+        let unit = name.clone();
+        return dispatch(name, service, move || supervise(&unit, role));
+    }
+    dispatch(name, service, body)
+}
+
+fn dispatch(
+    name: String,
+    service: Option<Service>,
+    body: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
     *WORK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Work {
         name: name.clone(),
         service,
@@ -809,7 +846,14 @@ pub async fn stop_requested() {
 /// Tell the service manager that this service serves: one that depends on it then starts, and an
 /// installer learns that it works.
 pub fn notify_ready() -> Result<()> {
-    report(ServiceState::Running, 0);
+    if in_container() {
+        use std::io::Write;
+        let mut output = std::io::stdout().lock();
+        output.write_all(READY)?;
+        output.flush()?;
+    } else {
+        report(ServiceState::Running, 0);
+    }
     Ok(())
 }
 
@@ -825,4 +869,156 @@ pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0; 32]);
     File::open(credential_file(*service, name))?.read_exact(&mut *seed)?;
     Ok(seed)
+}
+
+const READY: &[u8] = b"rtkd ready\n";
+const CLIENT: &str = "internetClient";
+const PRIVATE: &str = "privateNetworkClientServer";
+const SERVER: &str = "internetClientServer";
+
+/// Only the virtual account can create and remove its per-user profile. Keep durable
+/// state outside it. A crash can leave a profile, which the next start reopens.
+fn supervise(unit: &str, service: Service) -> Result<()> {
+    use win_custody::AppContainerProfile;
+    let directory = service_directory(unit);
+    rtk_crypto::log::init(rtk_env::log::Program::Daemon, Some(directory.clone()));
+    let account = rtk_ipc::current_account()?;
+    if account != service_account(unit)? {
+        return Err(Error::denied(
+            "the service needs its dedicated virtual account",
+        ));
+    }
+    let custodian = unit == service.custodian_user();
+    let capabilities: &[&str] = if custodian {
+        &[CLIENT, PRIVATE]
+    } else {
+        &[CLIENT, PRIVATE, SERVER]
+    };
+    let profile = AppContainerProfile::create_or_open_with_capabilities(
+        unit,
+        unit,
+        "Ratatoskr installed service",
+        capabilities,
+    )
+    .inspect_err(|error| {
+        note!(
+            Refused,
+            Step::Process,
+            "Windows refused the service AppContainer profile",
+            os_error = error.raw_os_error().unwrap_or_default()
+        );
+    })?;
+    let result = (|| {
+        if profile.sid_string()? != rtk_ipc::container_sid(unit) {
+            return Err(Error::absent("unexpected AppContainer profile SID"));
+        }
+        rtk_ipc::contained(&account, unit, &directory);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let path = directory.join("door.sock");
+            let door = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id()).await?;
+            tokio::select! {
+                result = child_service(&profile, &path, custodian) => result,
+                () = rtk_ipc::door::serve(door) => Err(Error::absent("service loopback pipe stopped")),
+            }
+        })
+    })();
+    if let Err(error) = profile.delete() {
+        note!(
+            Warn,
+            Step::Process,
+            "Windows could not remove the stopped service profile",
+            os_error = error.raw_os_error().unwrap_or_default()
+        );
+        let _ = crate::kept_small::add(
+            &directory.join("service.log"),
+            &"AppContainer profile cleanup failed",
+        );
+        return result.and(Err(error.into()));
+    }
+    result
+}
+
+/// The child's stdout carries readiness and its stdin stays open until stop. The job
+/// owns every descendant even if startup fails or the service manager kills this process.
+async fn child_service(
+    profile: &win_custody::AppContainerProfile,
+    path: &Path,
+    custodian: bool,
+) -> Result<()> {
+    use win_custody::{Job, JobLimits, Launch, anonymous_pipe};
+    let job = Job::create(&JobLimits::new().kill_on_close(true))?;
+    let (input, lifetime) = anonymous_pipe()?;
+    let (ready, output) = anonymous_pipe()?;
+    let child = Launch::new(crate::process::program()?)
+        .args(std::env::args_os().skip(1))
+        .app_container(profile)
+        .env(rtk_ipc::door::DOOR, path)
+        .stdin(&input)
+        .stdout(&output)
+        .spawn_in_job(&job)?;
+    drop((input, output));
+    if !child.is_app_container()?
+        || !child.has_capability(CLIENT)?
+        || !child.has_capability(PRIVATE)?
+        || child.has_capability(SERVER)? == custodian
+    {
+        note!(
+            Refused,
+            Step::Process,
+            "service token does not match the required AppContainer and network capabilities",
+            custodian
+        );
+        return Err(Error::absent(
+            "Windows did not supply the service AppContainer and capabilities",
+        ));
+    }
+    note!(
+        Info,
+        Step::Process,
+        "service AppContainer token and network capabilities verified",
+        custodian
+    );
+    let (signal, mut received) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("service-ready".into())
+        .spawn(move || {
+            let mut bytes = [0; READY.len()];
+            let mut pipe = File::from(ready);
+            if pipe.read_exact(&mut bytes).is_ok() && bytes == READY {
+                let _ = signal.send(());
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+        })?;
+    let mut running = false;
+    let mut stop = Some(lifetime);
+    let mut deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        tokio::select! {
+            result = &mut received, if !running => {
+                result.map_err(|_| Error::absent("the contained service failed before readiness"))?;
+                running = true;
+                if stop.is_some() {
+                    report(ServiceState::Running, 0);
+                }
+            }
+            () = STOP.cancelled(), if stop.is_some() => {
+                drop(stop.take());
+                deadline = tokio::time::Instant::now() + PATIENCE;
+            }
+            () = tokio::time::sleep_until(deadline), if !running || stop.is_none() => {
+                return Err(Error::absent("the contained service timed out starting or stopping"));
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {
+                if let Some(code) = child.exit_code()? {
+                    if code == 0 && running {
+                        return Ok(());
+                    }
+                    return Err(Error::absent("the contained service exited unsuccessfully"));
+                }
+            }
+        }
+    }
 }

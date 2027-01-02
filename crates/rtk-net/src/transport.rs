@@ -23,6 +23,18 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
+// The Windows programs supply the IPC adapter. Keep DNS, pinning, deadlines
+// and TLS here, including when connecting to an installed broker on this host.
+#[cfg(windows)]
+type LocalConnect = fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
+#[cfg(windows)]
+static LOCAL_CONNECT: std::sync::OnceLock<LocalConnect> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn install_loopback_connector(connect: LocalConnect) {
+    let _ = LOCAL_CONNECT.set(connect);
+}
+
 /// One attempt's application-write progress. Keep a clone when cancelling a request:
 /// dropping a future does not undo an effect. Never reuse it for another attempt.
 #[derive(Clone, Default, Debug)]
@@ -259,6 +271,28 @@ impl Network {
     }
 
     async fn connect_tcp(&self, address: SocketAddr) -> std::result::Result<TcpStream, ErrorKind> {
+        #[cfg(windows)]
+        if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() {
+            // Never silently lose a caller's source-address constraint.
+            if self.source_address.is_some() {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Connect,
+                    "a service loopback pipe cannot pin the source address",
+                    port = address.port()
+                );
+                return Err(ErrorKind::Connect);
+            }
+            let connect = LOCAL_CONNECT.get().ok_or(ErrorKind::Connect)?;
+            return connect(address).await.map_err(|_| {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Connect,
+                    "local destination unavailable through the service pipe"
+                );
+                ErrorKind::Connect
+            });
+        }
         match self.source_address {
             Some(source) => {
                 if source.is_ipv4() != address.is_ipv4() {

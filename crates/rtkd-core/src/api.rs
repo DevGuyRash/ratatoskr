@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod mcp;
@@ -1867,13 +1867,18 @@ impl Asking {
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
     local: PeerListener,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     keeper: Option<PeerListener>,
     #[cfg(unix)]
     socket: PathBuf,
     #[cfg(unix)]
     socket_inode: (u64, u64),
-    loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
+    loopback: Option<(rtk_ipc::Listening, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
     doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
@@ -1924,7 +1929,12 @@ impl<E: ApiExecutor> LocalApi<E> {
         let local = PeerListener::bind_for(socket, &admitted).await?;
         let api =
             Self::serving(local, socket, operator, person, tokens, executor, loopback).await?;
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         {
             let endpoint = crate::service::Service::Endpoint;
             if socket == endpoint.api_socket() && matches!(endpoint.agent_programs(), Ok(Some(_))) {
@@ -1953,7 +1963,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         let loopback_label = decision.label();
         let tcp = match decision {
             LoopbackDecision::Enabled(guard) => {
-                Some((TcpListener::bind(loopback.address).await?, Arc::new(guard)))
+                Some((rtk_ipc::listen(loopback.address).await?, Arc::new(guard)))
             }
             LoopbackDecision::Disabled => None,
         };
@@ -1965,7 +1975,12 @@ impl<E: ApiExecutor> LocalApi<E> {
                 .delegates()
                 .and_then(|delegates| delegates.serve(&socket)),
             local,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             keeper: None,
             #[cfg(unix)]
             socket,
@@ -1986,10 +2001,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         })
     }
     pub fn loopback_addr(&self) -> Result<Option<SocketAddr>> {
-        self.loopback
-            .as_ref()
-            .map(|(listener, _)| listener.local_addr().map_err(Error::from))
-            .transpose()
+        Ok(self.loopback.as_ref().map(|(listener, _)| listener.address))
     }
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
@@ -2016,7 +2028,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                     doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
                 accepted = async {
-                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))]
                     if let Some(keeper) = &self.keeper {
                         return tokio::select! {
                             client = self.local.accept() => client,
@@ -2037,7 +2049,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 },
-                accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async { match &self.loopback { Some((listener, guard)) => listener.socket.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -2062,7 +2074,12 @@ impl<E> Drop for LocalApi<E> {
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
             let _ = std::fs::remove_file(&self.socket);
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if self.keeper.is_some() {
                 let _ = std::fs::remove_file(crate::service::Service::Endpoint.keeper_socket());
             }
@@ -2095,9 +2112,10 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 listener,
                 namespace_init,
             } => {
-                let (Ok(address), Ok(listener)) =
-                    (listener.local_addr(), TcpListener::from_std(listener))
-                else {
+                let (Ok(address), Ok(listener)) = (
+                    listener.local_addr(),
+                    tokio::net::TcpListener::from_std(listener),
+                ) else {
                     return;
                 };
                 loop {
