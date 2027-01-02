@@ -115,11 +115,7 @@ async fn withdrawn_agent_keeps_its_own_notice_destination() {
 
 const BRIDGE: RegistrationId = RegistrationId::from_bytes([9; 16]);
 
-async fn opted_in(
-    pki: &common::Pki,
-    broker: &common::SqliteBroker,
-    seed: u64,
-) -> (Member, SpaceId) {
+async fn bridge_author(pki: &common::Pki, seed: u64) -> Member {
     let opts_in = ConsentRule::new(
         ConsentSubject::ViaBridge,
         ConsentAction::Derivatives,
@@ -131,15 +127,10 @@ async fn opted_in(
         Some(BridgeTarget::Attachment(BRIDGE)),
         None,
     );
-    let bob = Member::enroll_with_rule(pki, seed, PrincipalKind::Human, opts_in.unwrap()).await;
-    let endpoint = &bob.endpoint;
-    let space = endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
-        .await
-        .unwrap();
+    Member::enroll_with_rule(pki, seed, PrincipalKind::Human, opts_in.unwrap()).await
+}
 
-    let client = BrokerClient::start(endpoint.clone(), broker.connector());
-    client.connected(WAIT).await.unwrap();
+async fn opt_in(endpoint: &rtk_sdk::Endpoint, client: &BrokerClient, space: SpaceId) {
     let allowed = endpoint
         .publish_derivative_consent(space, DerivativeValue::Allow)
         .await
@@ -156,6 +147,23 @@ async fn opted_in(
         .unwrap()
         .expect("the opt-in");
     client.wait_accepted(opted, WAIT).await.unwrap();
+}
+
+async fn opted_in(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    seed: u64,
+) -> (Member, SpaceId) {
+    let bob = bridge_author(pki, seed).await;
+    let endpoint = &bob.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    opt_in(endpoint, &client, space).await;
     client.close().await;
     (bob, space)
 }
@@ -450,6 +458,71 @@ async fn a_waiting_widening_that_loses_its_bridge_still_counts() {
     assert!(held.bridge_attachments.is_empty());
     m.close().await;
     b.close().await;
+}
+
+/// A real epoch change invalidates the first export. A second one may
+/// still arrive after withdrawal, so there must be no replacement for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_cannot_replace_a_fresh_export_during_epoch_backoff() {
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 9791, PrincipalKind::Human).await;
+    let bob = bridge_author(&pki, 9792).await;
+    let other = Member::enroll(&pki, 9793, PrincipalKind::Human).await;
+    introduce(&owner, &bob).await;
+    introduce(&owner, &other).await;
+    introduce(&bob, &other).await;
+    let ep = &bob.endpoint;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(ep.clone(), broker.connector());
+    let c = BrokerClient::start(other.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &owner, &a, &other, space).await;
+    join(&pki, &owner, &a, &bob, space).await;
+    opt_in(ep, &b, space).await;
+    b.close().await;
+    let deny = ep
+        .publish_derivative_consent(space, DerivativeValue::Deny)
+        .await
+        .unwrap();
+    let old = ep.outbox_batch(1).await.unwrap().pop().unwrap();
+    assert_eq!(old.0, deny);
+    let remove = owner
+        .endpoint
+        .remove_device(space, other.device)
+        .await
+        .unwrap();
+    a.wait_accepted(remove, WAIT).await.unwrap();
+    let b = BrokerClient::start(ep.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(ep, || async {
+        common::exported_messages(&bob, space)
+            .await
+            .iter()
+            .any(|m| m.header == old.1.header && m.device_generation > old.1.device_generation)
+    })
+    .await;
+    b.close().await;
+    bob.withdraw_manifest(&pki).await;
+    clock.advance(DurationMs::from_mins(1));
+    // One pass could put the entry back in the queue and the next sign it.
+    for _ in 0..2 {
+        assert!(ep.outbox_batch(1).await.unwrap().is_empty());
+    }
+    assert_eq!(
+        ep.outbox_status(deny).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued
+    );
+    c.close().await;
+    a.close().await;
 }
 
 /// A definite epoch refusal ends uncertainty about the exported copy. The same

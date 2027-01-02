@@ -1053,6 +1053,12 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
     let exported = p
         .alice_sends(within_a_minute(text(p.space, p.thread, "export me soon")))
         .await;
+    let (_, staged) = p
+        .bob
+        .endpoint
+        .stage_bundle_files(p.space, Seq(exported.seq.0 - 1), 1 << 24, 10_000, false)
+        .await
+        .unwrap();
     let locator = p.bob.endpoint.create_locator(located).await.unwrap();
     assert!(p.bob.endpoint.body(read).await.is_ok());
     assert_eq!(
@@ -1067,6 +1073,16 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
     );
 
     clock.advance(DurationMs::from_mins(2));
+    // No other read or export has burned the staged message yet.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .publish_bundles(vec![staged])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BundleStale
+    );
     // Reading the body: refused, and the copy is burned for good.
     assert_eq!(
         p.bob.endpoint.body(read).await.unwrap_err().outcome(),

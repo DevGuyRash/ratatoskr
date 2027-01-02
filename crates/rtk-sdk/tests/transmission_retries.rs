@@ -752,15 +752,28 @@ async fn redrive_window_starts_at_exhaustion_and_cannot_be_renewed() {
 /// commit that arrived after an epoch refusal but before its jitter expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stale_send_follows_a_second_rotation_during_backoff_across_restart() {
-    stale_during_backoff(false).await;
+    stale_during_backoff(Backoff::Rotate).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn export_cannot_resurrect_a_quote_redacted_during_epoch_backoff() {
-    stale_during_backoff(true).await;
+    stale_during_backoff(Backoff::Redact).await;
 }
 
-async fn stale_during_backoff(burn: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn only_an_export_of_the_last_epoch_keeps_a_burned_retry_uncertain() {
+    for exported in [false, true] {
+        stale_during_backoff(Backoff::Miss { exported }).await;
+    }
+}
+
+enum Backoff {
+    Rotate,
+    Redact,
+    Miss { exported: bool },
+}
+
+async fn stale_during_backoff(case: Backoff) {
     let clock = ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
@@ -811,16 +824,29 @@ async fn stale_during_backoff(burn: bool) {
         .acknowledge_membership(space, None)
         .await
         .unwrap();
-    let id = sender
-        .endpoint
-        .reply(
-            source,
-            initial.main_thread,
-            "across rotations".into(),
-            Some("quoted source".into()),
-        )
-        .await
-        .unwrap();
+    let id = if matches!(case, Backoff::Miss { .. }) {
+        sender
+            .endpoint
+            .send_derived(
+                space,
+                initial.main_thread,
+                "across rotations".into(),
+                vec![source],
+            )
+            .await
+            .unwrap()
+    } else {
+        sender
+            .endpoint
+            .reply(
+                source,
+                initial.main_thread,
+                "across rotations".into(),
+                Some("quoted source".into()),
+            )
+            .await
+            .unwrap()
+    };
     let original = sender
         .endpoint
         .outbox_batch(1)
@@ -855,7 +881,7 @@ async fn stale_during_backoff(burn: bool) {
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].header, original.header);
     assert!(exported[0].device_generation > original.device_generation);
-    if burn {
+    if matches!(case, Backoff::Redact) {
         b.close().await;
         sender.endpoint.burn_local(source).await.unwrap();
         sender.reopen(&pki).await;
@@ -885,6 +911,45 @@ async fn stale_during_backoff(burn: bool) {
     assert!(sender.endpoint.outbox_batch(1).await.unwrap().is_empty());
     sender.reopen(&pki).await;
     clock.advance(DurationMs::from_secs(6));
+    if let Backoff::Miss { exported } = case {
+        let ep = &sender.endpoint;
+        if exported {
+            let given = common::exported_messages(&sender, space).await;
+            assert_eq!(
+                rtk_mls::Envelope::decode(&given[0].mls).unwrap().epoch,
+                initial.epoch + 2
+            );
+        }
+        let before = broker.send_attempts();
+        broker.overload_sends(100, true);
+        let b = BrokerClient::start(ep.clone(), broker.connector());
+        eventually(ep, || async { broker.send_attempts() > before }).await;
+        b.close().await;
+        ep.apply_feeds(pki.global_burn(&broker, &owner, source, 2).await)
+            .await
+            .unwrap();
+        assert!(ep.outbox_batch(16).await.unwrap().is_empty());
+        let unknown = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(ep.outbox_status(id).await.unwrap(), unknown);
+        broker.overload_sends(0, false);
+        let b = BrokerClient::start(ep.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        b.read_through(space, WAIT).await.unwrap();
+        if exported {
+            assert_eq!(ep.outbox_status(id).await.unwrap(), unknown);
+        } else {
+            assert_eq!(
+                b.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+                Outcome::TargetBurned
+            );
+        }
+        assert_eq!(ep.space_info(space).await.unwrap().epoch, initial.epoch + 2);
+        b.close().await;
+        for client in clients {
+            client.close().await;
+        }
+        return;
+    }
     let (retry_id, retry) = sender
         .endpoint
         .outbox_batch(1)

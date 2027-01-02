@@ -17,6 +17,26 @@ pub(crate) fn exported(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.put(EXPORTED, &id.0, &())
 }
 
+/// Copies belong to the ciphertext. A definitive epoch refusal or a reseal
+/// after applying a commit rules out every copy of the old bytes. Preserve
+/// the retry clock and refusal count, including the current backoff.
+pub(crate) fn retire_copies(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(EXPORTED, &id.0)?;
+    tx.delete(RENEWED, &id.0)?;
+    tx.delete(EXHAUSTED_AT, &id.0)?;
+    if let Some(mut retry) = tx.get::<Retry>(RETRY, &id.0)? {
+        retry.attempts = 0;
+        retry.manual = false;
+        tx.put(RETRY, &id.0, &retry)?;
+    }
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Outbox,
+        "retired copies from an obsolete epoch"
+    );
+    Ok(())
+}
+
 // The broker did not answer an earlier budget of tries, and the entry got a new one.
 const RENEWED: &str = "outbox-earlier-tries";
 
