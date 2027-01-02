@@ -35,6 +35,7 @@ fn trust_of(printed: &Value) -> OrgTrust {
 struct Member {
     state: tempfile::TempDir,
     workspace: tempfile::TempDir,
+    agent_workspaces: tempfile::TempDir,
 }
 impl Member {
     fn new(provision: &RemoteBrokerProvision, watched: &Watched) -> Self {
@@ -42,6 +43,7 @@ impl Member {
         let member = Self {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
+            agent_workspaces: tempfile::tempdir().unwrap(),
         };
         let connection = rtk_sdk::provision::Connection {
             broker: provision.clone(),
@@ -65,9 +67,10 @@ impl Member {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
-        // Each successful named up binds its working directory to that device (§4.4).
+        // Workspace lookup walks ancestors (§4.4). A named agent must
+        // start outside the directory its parent bound during enrollment.
         let workspace = match args {
-            ["--agent", name, ..] => self.workspace.path().join(name),
+            ["--agent", name, ..] => self.agent_workspaces.path().join(name),
             _ => self.workspace.path().to_owned(),
         };
         std::fs::create_dir_all(&workspace).unwrap();
