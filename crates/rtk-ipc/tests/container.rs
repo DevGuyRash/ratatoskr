@@ -32,6 +32,7 @@ async fn hear(path: &Path) -> Vec<u8> {
     let mut stream = connect_stream(path)
         .await
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    println!("connected to {}", path.display());
     read_frame(&mut stream, 64).await.unwrap()
 }
 
@@ -40,11 +41,13 @@ async fn answer(path: &Path, times: usize, ready: impl FnOnce()) {
         .await
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     ready();
-    for _ in 0..times {
+    for caller in 1..=times {
         let (mut stream, _) = listener.accept().await.unwrap();
+        println!("caller {caller} is connected");
         write_frame(&mut stream, b"served", 64).await.unwrap();
         // The pipe's end must not overtake what was just written.
         let _ = read_frame(&mut stream, 64).await;
+        println!("caller {caller} has gone");
     }
 }
 
@@ -129,14 +132,14 @@ struct Contained {
     _lifetime: std::os::windows::io::OwnedHandle,
 }
 impl Contained {
-    fn finish(self) {
+    fn finish(self, name: &str) {
         self.process.wait(Some(LIMIT)).unwrap();
         let code = self.process.exit_code().unwrap();
         if code.is_none() {
             self.process.terminate(1).unwrap();
         }
         let text = self.text.join().unwrap();
-        assert_eq!(code, Some(0), "{text}");
+        assert_eq!(code, Some(0), "{name}: {text}");
     }
 }
 
@@ -206,15 +209,15 @@ async fn contained_service(reached: bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     if !ready.exists() {
-        running.finish();
+        running.finish("server");
         panic!("the contained server ended early");
     }
     door.await.unwrap();
 
     if reached {
         assert_eq!(hear(&socket(&place)).await, b"served");
-        start(&client, &job, &program("client.exe", &client), &place).finish();
-        running.finish();
+        start(&client, &job, &program("client.exe", &client), &place).finish("client");
+        running.finish("server");
     } else {
         running.process.terminate(1).unwrap();
         running.process.wait(Some(LIMIT)).unwrap();

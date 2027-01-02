@@ -2334,8 +2334,8 @@ fn with_a_security_key(options: &[String]) {
     // Nobody but this endpoint could tell the custodian whose feed of revocations to read: it runs
     // its own broker, and no administrator named another.
     let (_, policy) = activation("endpoint", &asked);
-    let judged = eventually("the secret's use beside the endpoint's own broker", || {
-        let reply = secret_use(
+    let judge = || {
+        secret_use(
             &up["solo"]["space"],
             &policy.handle,
             "bound:webhook-verify:verify",
@@ -2347,12 +2347,31 @@ fn with_a_security_key(options: &[String]) {
                 },
                 "content_base64": data_encoding::BASE64.encode(b"{}"),
             }),
-        );
+        )
+    };
+    let judged = eventually("the secret's use beside the endpoint's own broker", || {
+        let reply = judge();
         (reply["reply"]["status"] == "completed")
             .then(|| reply["reply"]["result"].clone())
             .ok_or_else(|| reply.to_string())
     });
     assert_eq!(judged["output"]["valid"], false, "{judged}");
+    let guidance = classes("endpoint")["s2_guidance"].clone();
+    let named = guidance.as_str().unwrap();
+    assert!(named.contains("the service itself named"), "{named}");
+    result(rtk(
+        OPERATOR,
+        &[
+            "--service",
+            "endpoint",
+            "secret",
+            "revoke",
+            "--args",
+            &json!({ "handle": policy.handle }).to_string(),
+        ],
+        b"",
+    ));
+    refused(&judge(), "secret-use-denied");
     let through = put(&|policy| {
         policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
         policy["contained_uses"] = json!([{

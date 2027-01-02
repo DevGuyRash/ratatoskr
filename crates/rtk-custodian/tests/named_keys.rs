@@ -1461,6 +1461,63 @@ async fn a_saved_feed_follows_only_a_continuous_chain_to_the_installed_server() 
     assert_eq!(query(&holder).await, after);
 }
 
+/// An endpoint may name the broker it runs itself. That one speaks for its own spaces, and for none
+/// that is at another server or whose server nobody named (§7.11, §17.5).
+#[tokio::test]
+async fn a_broker_the_endpoint_named_itself_counts_only_for_its_own_spaces() {
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+    let (own, other) = (key(KeyClass::Broker), key(KeyClass::Broker));
+    let creator = Creator::new(1);
+    let deliver = async |c: &Custodian, env: &Env, server: Option<&SigningKey>| {
+        let policy = own_policy(&creator, c.identity().custodian_key, env.now());
+        let payload = import_payload(c, &creator, &policy, &token(), env.now()).await;
+        let mut facts = creator.facts(IngestOrigin::Import);
+        facts.sequencer = server.map(SigningKey::verifying_key);
+        let accepted = c.accept(payload, facts).await;
+        accepted
+            .map(|_| policy.handle)
+            .map_err(|error| error.outcome())
+    };
+    let feed = async |c: &Custodian, handle| answer_gate(c, GateCall::Feed { handle }).await;
+
+    let env = Env::new();
+    let c = env.open().await;
+    let unnamed = deliver(&c, &env, None).await.unwrap();
+    c.pin_own_feed(own.verifying_key()).unwrap();
+    assert_eq!(
+        feed(&c, unnamed).await,
+        GateAnswer::Refused(Outcome::PolicyInputStale)
+    );
+    assert_eq!(
+        deliver(&c, &env, None).await,
+        Err(Outcome::PolicyInputStale)
+    );
+    let held = deliver(&c, &env, Some(&own)).await.unwrap();
+    assert!(matches!(feed(&c, held).await, GateAnswer::Feed(_)));
+    // The space is known here with its server, and the first broker named stays.
+    assert_eq!(
+        deliver(&c, &env, Some(&other)).await,
+        Err(Outcome::PolicyDenied)
+    );
+    assert!(c.pin_own_feed(other.verifying_key()).is_err());
+
+    let env = Env::new();
+    let c = env.open().await;
+    c.pin_own_feed(own.verifying_key()).unwrap();
+    let elsewhere = deliver(&c, &env, Some(&other)).await.unwrap();
+    assert_eq!(
+        feed(&c, elsewhere).await,
+        GateAnswer::Refused(Outcome::NotAdmitted)
+    );
+    assert_eq!(
+        deliver(&c, &env, Some(&own)).await,
+        Err(Outcome::PolicyDenied)
+    );
+}
+
 /// A signed snapshot from a listed server is insufficient without the two brokers'
 /// completed admission for the device and space inside this delivery.
 #[tokio::test]

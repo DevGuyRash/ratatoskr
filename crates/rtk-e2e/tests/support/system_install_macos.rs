@@ -1054,8 +1054,15 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
             "rtk-custodian-gateway",
         ),
     ] {
-        let owner = tool("/bin/ps", &["-o", "uid=", "-p", &pid(label)]);
-        assert_eq!(owner.trim(), uid(user).to_string(), "{label}");
+        // A sandboxed one starts as root. Neither a user nor a group of root is left to go back to.
+        let identity = ["uid=", "ruid=", "svuid=", "rgid=", "svgid="];
+        let identity = identity.map(|part| {
+            let shown = tool("/bin/ps", &["-o", part, "-p", &pid(label)]);
+            shown.trim().to_owned()
+        });
+        // The installer gives an account and its group one number.
+        let own = [(); 5].map(|()| uid(user).to_string());
+        assert_eq!(identity, own, "{label}");
         let shell = tool(
             "/usr/bin/dscl",
             &[".", "-read", &format!("/Users/{user}"), "UserShell"],
