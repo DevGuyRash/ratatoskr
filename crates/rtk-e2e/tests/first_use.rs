@@ -3079,3 +3079,52 @@ fn native_user_restart_and_retry() {
         second["principal"]
     );
 }
+
+/// The README runs all commands in one folder. Pass --agent in the arguments
+/// so the harness doesn't move the named agent into a separate workspace.
+#[test]
+fn readme_agents_share_one_folder() {
+    let mut home = Installation::new();
+    home.done(None, &["up"]);
+    home.done(None, &["up", "--agent", "bob"]);
+    home.run_daemon();
+    let dm = home.done(None, &["dm", "bob"]);
+    let space = text(&dm, "space");
+    for greeting in ["Hello bob", "After the restart"] {
+        home.done(None, &["send", "--space", space, "--text", greeting]);
+        home.eventually(greeting, || {
+            home.done(None, &["--agent", "bob", "inbox"])["messages"]
+                .as_array().unwrap().iter().find(|m| m["text"] == greeting).cloned()
+        });
+        if greeting == "Hello bob" {
+            home.done(None, &["--agent", "bob", "send", "--space", space, "--text", "Hello yourself"]);
+            home.receives(None, "Hello yourself");
+            home.stop_daemon();
+            home.run_daemon();
+        }
+    }
+}
+
+#[test]
+fn readme_person_and_helper_share_one_folder() {
+    let mut home = Installation::new();
+    let up = home.done(None, &["up", "--person"]);
+    let person = text(&up, "principal");
+    home.run_daemon();
+    home.done(None, &["up", "--agent", "helper"]);
+    let dm = ["--agent", "helper", "dm", person];
+    assert_eq!(home.refused(None, &dm), "ceremony-required");
+    let held = home.eventually("the person's airlock", || {
+        home.done(None, &["airlock", "list"])["held"].as_array().unwrap().first().cloned()
+    });
+    let proposal = text(&held, "proposal");
+    let shown = home.shared_shell(None, &["confirm", proposal]);
+    let (_, code) = text(&shown, "reason").rsplit_once("Code: ").unwrap();
+    let approved = home.shared_shell(None, &["confirm", proposal, "--code", code]);
+    assert_eq!(approved["outcome"], "durably-queued", "{approved}");
+    home.eventually("helper reaches the person", || {
+        home.rtk(None, &dm)["result"]["space"].as_str().map(str::to_owned)
+    });
+    let hook = home.command(None, &["inbox", "hook"]).output().unwrap();
+    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty(), "{hook:?}");
+}
