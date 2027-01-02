@@ -1527,16 +1527,46 @@ fn dialogue_serves_a_pair_from_before_pair_origin() {
         let db =
             rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
         let key = rtk_codec::to_vec(&("rtk-bridges", "pair-origin", pair)).unwrap();
-        db.with_txn(|tx| {
-            assert_eq!(
-                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
-                    .unwrap(),
-                1
-            );
-            Ok(())
-        })
-        .unwrap();
         let held = s.bridge.registration(id).await.unwrap();
-        s.bridge.serve_dialogue(&held).await.unwrap();
+        // A broken notice lookup and an older store with no lookup record
+        // must both allow the next member request to reach its answer.
+        for broken in [false, true] {
+            db.with_txn(|tx| {
+                let sql = if broken {
+                    "INSERT INTO endpoint_kv(key,value) VALUES(?1,X'00')"
+                } else {
+                    "DELETE FROM endpoint_kv WHERE key=?1"
+                };
+                assert_eq!(tx.execute(sql, [&key]).unwrap(), 1);
+                Ok(())
+            })
+            .unwrap();
+            let request = principal::unlink(
+                &s.alice.endpoint,
+                &s.a,
+                pair,
+                id,
+                account_of("U-alice"),
+                s.alice.principal,
+            )
+            .await
+            .unwrap();
+            until(&s.member.endpoint, || async {
+                s.bridge.serve_dialogue(&held).await.unwrap();
+                dialogue::read_all(&s.member.endpoint, pair, rtk_types::Seq(0))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find_map(|(_, item)| match item {
+                        Some(Dialogue::LinkResult {
+                            confirmation,
+                            outcome: None,
+                            ..
+                        }) if confirmation == request => Some(()),
+                        _ => None,
+                    })
+            })
+            .await;
+        }
     });
 }

@@ -359,8 +359,16 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(report);
         }
         let me = self.principal().await?;
-        if registration.is_pair().await? {
-            self.tell_pair_link(registration).await?;
+        if registration.is_pair().await?
+            && let Err(error) = self.tell_pair_link(registration).await
+        {
+            note!(
+                Warn,
+                Step::Bridge,
+                "pair link notice deferred until next pass",
+                registration = config.id,
+                outcome = error.0
+            );
         }
         let cursor_key = key("dialogue-cursor", &config.id)?;
         let mut cursor: Seq = self.store.get(cursor_key.clone()).await?.unwrap_or(Seq(0));
@@ -954,17 +962,31 @@ impl<T: PlatformTransport> Bridge<T> {
                 }
                 Some(config.space)
             };
-            self.identities().end_link(account, principal, admin_in, Some(record.message)).await?;
-            if admin_in.is_some() {
-                let thread=self.endpoint.space_info(config.space).await.map_err(crate::bridge::read_error)?.main_thread;
-                let name=principal.to_string();
-                let text=format!("{name}, an administrator stopped use of your platform account link in this space.");
-                let mut notice=Compose::new(config.space,thread,Payload::Text(rtk_proto::TextPayload{text,supersedes:None}));
-                notice.mentions.push(rtk_proto::Mention{target:rtk_proto::MentionTarget::Principal(principal),start:0,end:name.len() as u32});
-                let digest=rtk_crypto::sha256(&key("link-disabled-notice",&record.message)?);
-                let mut bytes=[0;16];
+            let changed = self.identities()
+                .end_link(account, principal, admin_in, Some(record.message))
+                .await?;
+            if changed && admin_in.is_some() {
+                let thread = self.endpoint.space_info(config.space).await
+                    .map_err(crate::bridge::read_error)?.main_thread;
+                let name = principal.to_string();
+                let text = format!(
+                    "{name}, an administrator stopped use of your platform account link in this space."
+                );
+                let mut notice = Compose::new(
+                    config.space,
+                    thread,
+                    Payload::Text(rtk_proto::TextPayload { text, supersedes: None }),
+                );
+                notice.mentions.push(rtk_proto::Mention {
+                    target: rtk_proto::MentionTarget::Principal(principal),
+                    start: 0,
+                    end: name.len() as u32,
+                });
+                let digest = rtk_crypto::sha256(&key("link-disabled-notice", &record.message)?);
+                let mut bytes = [0; 16];
                 bytes.copy_from_slice(&digest[..16]);
-                self.endpoint.send_idempotent(notice,RequestId::from_bytes(bytes),digest).await.map_err(crate::bridge::read_error)?;
+                self.endpoint.send_idempotent(notice, RequestId::from_bytes(bytes), digest)
+                    .await.map_err(crate::bridge::read_error)?;
             }
             Ok(())
         }
@@ -1258,6 +1280,21 @@ struct PairOrigin {
 type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
 
 impl BridgeStore {
+    /// All checks of a pair use the group that introduced it. Its own
+    /// membership consists only of the bridge and the counterpart.
+    pub(crate) async fn link_space(&self, space: Option<SpaceId>) -> Result<Option<SpaceId>> {
+        let Some(id) = space else { return Ok(None) };
+        let Some(origin) = self.get::<PairOrigin>(key("pair-origin", &id)?).await? else {
+            return Ok(space);
+        };
+        Ok(Some(
+            Registration::open(self.clone(), origin.attachment)
+                .await?
+                .config()
+                .space,
+        ))
+    }
+
     /// Project verified hold changes incrementally for the member's bridge list.
     pub async fn matrix_hold(
         &self,
@@ -1375,7 +1412,7 @@ impl BridgeStore {
         let attachment = Registration::open(self.clone(), origin.attachment).await?;
         let current = crate::identity::Identities::new(self.clone())
             .at(endpoint)
-            .in_space(attachment.config().space)
+            .in_space(space)
             .linked(&origin.account)
             .await?;
         let represented = match (origin.link, link, proof) {
@@ -1635,15 +1672,18 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        let origin: PairOrigin = self
+        // Older stores cannot establish which space governed this pair.
+        if self
             .store
-            .get(key("pair-origin", &config.space)?)
+            .get::<PairOrigin>(key("pair-origin", &config.space)?)
             .await?
-            .ok_or(Error(Outcome::DependencyMissing))?;
-        let via = self.registration(origin.attachment).await?;
+            .is_none()
+        {
+            return Ok(());
+        }
         let linked = self
             .identities()
-            .in_space(via.config().space)
+            .in_space(config.space)
             .linked(&account)
             .await?
             .map(|link| link.principal)
