@@ -210,7 +210,7 @@ pub(crate) async fn finish<P, J>(
     recovery: &mut Start,
     restored: bool,
     mut marks: Option<Unjournaled>,
-    peers: &mut Option<tokio::net::TcpListener>,
+    peers: &mut Option<rtk_ipc::Listening>,
 ) -> BrokerResult<(bool, Option<JournalHead>)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,

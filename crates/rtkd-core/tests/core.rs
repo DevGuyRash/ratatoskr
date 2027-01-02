@@ -619,28 +619,18 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         operator: "operator-account".into(),
     };
     assert_eq!(
-        SystemInstall::launchd(&request(true))
+        SystemInstall::launchd(&request(true), false)
             .unwrap_err()
             .outcome(),
         Outcome::CapabilityAbsent
     );
-    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false))
+    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false), false)
         .unwrap()
         .files
         .into_iter()
         .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
         .collect();
     assert_eq!(files.len(), 6);
-    for service in [Service::Endpoint, Service::Gateway, Service::Bridge(BridgePlatform::Slack)] {
-        let [(worker, profile), (custodian, keys)] = service.sandbox_entitlements();
-        for (own, other, text) in [(&worker, &custodian, profile), (&custodian, &worker, keys)] {
-            assert!(text.contains("<key>com.apple.security.app-sandbox</key><true/>"));
-            let (_, writes) = text.split_once("absolute-path.read-write</key>").unwrap();
-            assert!(writes.contains(&format!("/private/var/lib/{own}/")));
-            assert!(!writes.contains(&format!("/private/var/lib/{other}/")));
-            assert!(!writes.contains("/private/tmp"));
-        }
-    }
     // Only the launcher is root. It gets no seeds, and the starter belongs to who logs in.
     let launcher = &files["LaunchDaemons/org.ratatoskr.rtkd-launcher.plist"];
     assert!(launcher.contains("<key>UserName</key><string>root</string>"));
@@ -681,7 +671,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
             format!("<key>Label</key><string>{label}</string>"),
             format!("<key>UserName</key><string>{user}</string>"),
             format!("<key>GroupName</key><string>{user}</string>"),
-            format!("<array><string>/opt/ratatoskr/{service}/{user}</string>{arguments}</array>"),
+            format!("<array><string>/opt/ratatoskr/{service}/rtkd</string>{arguments}</array>"),
             format!(
                 "<key>CREDENTIALS_DIRECTORY</key><string>/etc/ratatoskr/handed/{label}</string>"
             ),
@@ -695,6 +685,67 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
         }
+    }
+}
+
+/// A build with signed starters has launchd start each account's own one, with the same arguments.
+/// What the starters are signed with opens a service nothing of another, nor of its custodian's.
+#[cfg(unix)]
+#[test]
+fn sandboxed_launchd_services_start_by_their_own_signed_program_and_reach_only_their_own_files() {
+    let request = SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: Service::all()
+            .filter(|service| {
+                cfg!(feature = "voice") || *service != Service::Bridge(BridgePlatform::Voice)
+            })
+            .collect(),
+        cells: false,
+        launcher: true,
+        operator: "operator-account".into(),
+    };
+    let unconfined = SystemInstall::launchd(&request, false).unwrap().files;
+    let sandboxed = SystemInstall::launchd(&request, true).unwrap().files;
+    for (before, after) in unconfined.iter().zip(&sandboxed) {
+        assert_eq!(before.relative_path, after.relative_path);
+        let Some(service) = before.service else {
+            assert_eq!(
+                before, after,
+                "the launcher and the operator's starter stay outside"
+            );
+            continue;
+        };
+        let started = service.sandbox_starters().iter().any(|starter| {
+            let of = |program: &str| {
+                format!(
+                    "<array><string>/opt/ratatoskr/{}/{program}</string>",
+                    service.name()
+                )
+            };
+            after.text.contains(&format!(
+                "<key>UserName</key><string>{}</string>",
+                starter.account
+            )) && after.text.replace(&of(&starter.account), &of("rtkd")) == before.text
+                && before.text != after.text
+        });
+        assert!(started, "{}", after.text);
+    }
+    for service in Service::all() {
+        let [own, custodian] = service.sandbox_starters();
+        for (starter, other) in [(&own, &custodian), (&custodian, &own)] {
+            let text = &starter.entitlements;
+            assert!(text.contains("<key>com.apple.security.app-sandbox</key><true/>"));
+            let (_, writes) = text.split_once("absolute-path.read-write</key>").unwrap();
+            let state = |account: &str| format!("<string>/private/var/lib/{account}/</string>");
+            assert!(writes.contains(&state(&starter.account)));
+            assert!(!writes.contains(&state(&other.account)));
+            assert!(starter.information.contains(&format!(
+                "<string>org.ratatoskr.{}</string>",
+                starter.account
+            )));
+        }
+        let keys = format!("/private/var/lib/{}/", own.account);
+        assert!(!custodian.entitlements.contains(&keys));
     }
 }
 

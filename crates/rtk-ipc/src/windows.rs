@@ -97,12 +97,10 @@ pub fn account_named(name: &str) -> io::Result<(String, bool)> {
 }
 
 fn sid_of(authority: &str, digest: &[u8]) -> String {
-    digest
-        .chunks_exact(4)
-        .fold(authority.to_owned(), |sid, part| {
-            let part = u32::from_le_bytes([part[0], part[1], part[2], part[3]]);
-            format!("{sid}-{part}")
-        })
+    let (parts, _) = digest.as_chunks();
+    parts.iter().fold(authority.to_owned(), |sid, part| {
+        format!("{sid}-{}", u32::from_le_bytes(*part))
+    })
 }
 fn utf16(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()

@@ -615,7 +615,7 @@ async fn post_vote(
 pub async fn serve(state: &Path) -> Result<()> {
     let member = Member::load(state)?;
     let tls = member.service.listener.tls()?;
-    let listener = tokio::net::TcpListener::bind(member.service.listener.listen).await?;
+    let listener = rtk_ipc::listen(member.service.listener.listen).await?;
     let server = Server {
         custodian: member.service.custodian,
         member: Arc::new(Mutex::new(member)),

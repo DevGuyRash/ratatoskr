@@ -191,7 +191,8 @@ pub async fn serve(door: PeerListener) {
                     rtk_crypto::log::note!(
                         Refused,
                         rtk_crypto::log::Step::Ipc,
-                        "service pipe accepts only loopback destinations"
+                        "service pipe accepts only loopback destinations",
+                        port = address.port()
                     );
                     return;
                 }

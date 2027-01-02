@@ -960,7 +960,8 @@ async fn child_service(
         note!(
             Refused,
             Step::Process,
-            "service token does not match the required AppContainer and network capabilities"
+            "service token does not match the required AppContainer and network capabilities",
+            custodian
         );
         return Err(Error::absent(
             "Windows did not supply the service AppContainer and capabilities",

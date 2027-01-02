@@ -278,7 +278,8 @@ impl Network {
                 rtk_env::log::note!(
                     Refused,
                     rtk_env::log::Step::Connect,
-                    "a service loopback pipe cannot pin the source address"
+                    "a service loopback pipe cannot pin the source address",
+                    port = address.port()
                 );
                 return Err(ErrorKind::Connect);
             }

@@ -39,6 +39,7 @@ pub(crate) fn file_digest(mut file: std::fs::File) -> Result<[u8; 32]> {
     }
 }
 
+/// A sandboxed service on macOS may write temporary files only where `TMPDIR` says.
 /// Winsock loads providers under SystemRoot. Role scratch directories
 /// need a writable temporary root after clearing the rest of the environment.
 pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
@@ -50,7 +51,13 @@ pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
             .chain([("TMP", std::env::temp_dir().into_os_string())])
             .chain(std::env::var_os(rtk_ipc::door::DOOR).map(|path| (rtk_ipc::door::DOOR, path)))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("TMPDIR")
+            .map(|directory| ("TMPDIR", directory))
+            .into_iter()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     std::iter::empty()
 }
 

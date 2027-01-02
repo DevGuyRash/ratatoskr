@@ -4,7 +4,7 @@
 //! each service its seeds in a directory of its own below [`HANDED`], and makes its other
 //! directories (`macos`). What a definition holds is static text and the checked path of the
 //! executable, so nothing in it needs escaping.
-use super::{InstallFile, Service};
+use super::{InstallFile, Service, program};
 use crate::kept_small::LOG_FILE;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -93,11 +93,13 @@ impl Daemon<'_> {
 }
 
 /// The definitions of `services` and their custodians, relative to `/Library`, with the operator's
-/// starter and, if there is one, the sandbox launcher.
+/// starter and, if there is one, the sandbox launcher. `sandboxed` services are started by the
+/// signed program of their account.
 pub(super) fn definitions(
     executable: &str,
     services: &BTreeSet<Service>,
     launcher: bool,
+    sandboxed: bool,
 ) -> Vec<InstallFile> {
     let mut files = vec![starter(executable)];
     if launcher {
@@ -116,9 +118,12 @@ pub(super) fn definitions(
     for service in services {
         let (name, user) = (service.name(), service.user());
         let account = service.custody_account();
-        let directory = executable.rsplit_once('/').map_or("", |(path, _)| path);
-        let program = format!("{directory}/{name}/{user}");
-        let custody = format!("{directory}/{name}/{account}");
+        let program = program(executable, *service);
+        let started = |account: &str| match program.rsplit_once('/') {
+            Some((directory, _)) if sandboxed => format!("{directory}/{account}"),
+            _ => program.clone(),
+        };
+        let (program, custody) = (started(&user), started(&account));
         let mut own = vec![program.as_str()];
         match service {
             Service::Gateway => own.push("gateway-service"),
@@ -150,45 +155,68 @@ pub(super) fn definitions(
     files
 }
 
+/// What the program that starts one account's service in the App Sandbox is signed with.
+pub struct SandboxStarter {
+    /// The account, which is also the program's name.
+    pub account: String,
+    pub entitlements: String,
+    pub information: String,
+}
+
+const PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n";
+
 impl Service {
-    /// Signing inputs for the launchd entries. Use real paths for /etc and /var.
-    /// The other role's directory is inspected for ownership and mode. Its
-    /// contents stay private under the existing 0700 check.
-    pub fn sandbox_entitlements(self) -> [(String, String); 2] {
-        let user = self.user();
-        let custody = self.custody_account();
-        let entry = |own: &str, other: &str, label: String| {
-            let text = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.app-sandbox</key><true/>
-    <key>com.apple.security.network.client</key><true/>
-    <key>com.apple.security.network.server</key><true/>
-    <key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
-    <array>
-        <string>/opt/ratatoskr/</string>
-        <string>/Library/LaunchDaemons/</string>
-        <string>/Library/LaunchAgents/</string>
-        <string>/private/etc/ratatoskr/</string>
-        <string>/private/var/lib/{other}/</string>
-    </array>
-    <key>com.apple.security.temporary-exception.files.absolute-path.read-write</key>
-    <array>
-        <string>/private/var/lib/{own}/</string>
-        <string>/private/var/lib/rtk-run/{own}/</string>
-        <string>/private/var/lib/rtk-run/{other}/control.sock</string>
-        <string>/private/var/lib/rtk-run/rtk-launcher/launcher.sock</string>
-        <string>/private/var/log/ratatoskr/{label}.log</string>
-    </array>
-</dict>
-</plist>
-"#);
-            (own.to_owned(), text)
+    /// What the sandbox leaves the service and its custodian: the network, and the files below that
+    /// each needs. macOS wants real paths, without the links `/etc` and `/var`, and a directory to
+    /// end in a slash. File permissions still decide within that.
+    pub fn sandbox_starters(self) -> [SandboxStarter; 2] {
+        let (user, custodian) = (self.user(), self.custody_account());
+        let runtime = "/private/var/lib/rtk-run";
+        let starter = |account: &str, label: String, reads: &[String], talks_to: &[String]| {
+            let read = [
+                "/opt/ratatoskr/".to_owned(),
+                "/private/etc/ratatoskr/".into(),
+                // Each service checks that the definitions launchd starts it by are unchanged.
+                "/Library/LaunchDaemons/".into(),
+                "/Library/LaunchAgents/".into(),
+            ];
+            let write = [
+                format!("/private/var/lib/{account}/"),
+                format!("{runtime}/{account}/"),
+                format!("{runtime}/rtk-launcher/launcher.sock"),
+                format!("/private{}", log(&label).display()),
+            ];
+            let list = |access: &str, paths: [&[String]; 2]| {
+                let paths: String = paths
+                    .concat()
+                    .iter()
+                    .map(|path| format!("<string>{path}</string>\n"))
+                    .collect();
+                format!(
+                    "<key>com.apple.security.temporary-exception.files.absolute-path.{access}</key><array>\n{paths}</array>\n"
+                )
+            };
+            SandboxStarter {
+                entitlements: format!(
+                    "{PLIST}<key>com.apple.security.app-sandbox</key><true/>\n<key>com.apple.security.network.client</key><true/>\n<key>com.apple.security.network.server</key><true/>\n{}{}</dict></plist>\n",
+                    list("read-only", [&read, reads]),
+                    list("read-write", [&write, talks_to]),
+                ),
+                information: format!(
+                    "{PLIST}<key>CFBundleIdentifier</key><string>org.ratatoskr.{account}</string>\n<key>CFBundleName</key><string>{account}</string>\n<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n</dict></plist>\n"
+                ),
+                account: account.to_owned(),
+            }
         };
         [
-            entry(&user, &custody, self.launchd_label()),
-            entry(&custody, &user, self.custodian_launchd_label()),
+            // The service looks whether its custodian's directory is private, and calls it.
+            starter(
+                &user,
+                self.launchd_label(),
+                &[format!("/private/var/lib/{custodian}/")],
+                &[format!("{runtime}/{custodian}/control.sock")],
+            ),
+            starter(&custodian, self.custodian_launchd_label(), &[], &[]),
         ]
     }
 }

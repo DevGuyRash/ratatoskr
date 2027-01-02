@@ -213,7 +213,7 @@ pub(crate) async fn evidence(state: &Path) -> Result<serde_json::Value> {
 pub async fn installed() -> Result<()> {
     let state = installed_state()?;
     #[cfg(target_os = "macos")]
-    rtk_sdk::services::ipc::require_service_sandbox().map_err(|_| Error::from(Outcome::CapabilityAbsent))?;
+    rtk_sdk::services::ipc::observe_service_sandbox();
     tokio::select! {
         result=run_installed(state,state)=>result,
         ()=crate::custodian::parent_closed()=>Err(Outcome::TargetUnavailable.into()),

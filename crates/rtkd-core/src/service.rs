@@ -32,10 +32,10 @@ mod elsewhere;
     windows
 ))]
 pub use elsewhere::remote_custodian;
-#[cfg(target_os = "freebsd")]
-mod freebsd;
 #[cfg(target_os = "macos")]
 mod app_sandbox;
+#[cfg(target_os = "freebsd")]
+mod freebsd;
 mod launchd;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -317,7 +317,7 @@ impl Service {
             .join("control.sock")
     }
     /// Every service an installation can have.
-    fn all() -> impl Iterator<Item = Self> {
+    pub fn all() -> impl Iterator<Item = Self> {
         [Self::Endpoint, Self::Gateway]
             .into_iter()
             .chain(BridgePlatform::ALL.map(Self::Bridge))
@@ -722,20 +722,22 @@ impl SystemInstall {
     /// What this platform's service manager reads.
     pub fn native(request: &SystemInstallRequest) -> Result<Self> {
         if cfg!(target_os = "macos") {
-            Self::launchd(request)
+            Self::launchd(request, cfg!(signed_services))
         } else if cfg!(target_os = "freebsd") {
             Self::rcd(request)
         } else {
             Self::systemd(request)
         }
     }
-    pub fn launchd(request: &SystemInstallRequest) -> Result<Self> {
+    /// `sandboxed`: whether this build carries the signed programs that start each service in the
+    /// App Sandbox.
+    pub fn launchd(request: &SystemInstallRequest, sandboxed: bool) -> Result<Self> {
         let executable = checked(request)?;
         if request.cells {
             return Err(Error::absent("a veiled cell needs Linux"));
         }
         Ok(Self {
-            files: launchd::definitions(executable, &request.services, request.launcher),
+            files: launchd::definitions(executable, &request.services, request.launcher, sandboxed),
         })
     }
     pub fn rcd(request: &SystemInstallRequest) -> Result<Self> {
