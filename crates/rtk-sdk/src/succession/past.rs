@@ -775,7 +775,13 @@ pub(super) fn shown(
         .map(|(later, people)| {
             let (applied, text) = match &later.change {
                 Change::Dropped(text) => (false, text.clone()),
-                Change::Taken(taking) => (true, describe(taking, devices)),
+                Change::Taken(taking) => {
+                    let holder = match &**taking {
+                        Taking::Device(device) => devices.get(device).map(|(person, _)| *person),
+                        _ => None,
+                    };
+                    (true, describe(taking, holder))
+                }
             };
             LaterChange {
                 position: later.position,
@@ -787,11 +793,12 @@ pub(super) fn shown(
         .collect()
 }
 
-pub(super) fn describe(taking: &Taking, devices: &Devices) -> String {
+/// `holder` is whose device [`Taking::Device`] means.
+pub(super) fn describe(taking: &Taking, holder: Option<PrincipalId>) -> String {
     match taking {
         Taking::Person(person) => format!("{person} was removed"),
-        Taking::Device(device) => match devices.get(device) {
-            Some((person, _)) => format!("device {device} of {person} was removed"),
+        Taking::Device(device) => match holder {
+            Some(person) => format!("device {device} of {person} was removed"),
             None => format!("device {device} was removed"),
         },
         Taking::Role(role) => format!("the role {} was limited", role.role),

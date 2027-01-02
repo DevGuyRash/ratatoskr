@@ -560,6 +560,10 @@ pub(crate) fn epoch_started(
     let holders = crate::join_link::holders(&record.policy, &here);
     settle(&holders, &mut open);
     put_admissions(ctx, space, &open)?;
+    if !adds.is_empty() {
+        let committer = (committer.principal, committer.device);
+        crate::succession::late::members_came(ctx, space, committer)?;
+    }
     if let Some(doubt) = doubt(ctx.tx, space)?
         && sole(
             &holders,
@@ -1211,7 +1215,7 @@ pub(crate) fn evidence_settled(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> 
     Ok(())
 }
 
-fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+pub(crate) fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
     Ok(outbox::load(tx, id)?.is_some_and(|entry| {
         matches!(
             entry.state,

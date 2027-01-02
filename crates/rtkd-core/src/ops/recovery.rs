@@ -1331,8 +1331,17 @@ fn decide_with(space: rtk_types::SpaceId, position: rtk_types::Seq) -> String {
 }
 
 fn waiting_text(list: &rtk_sdk::WaitingChanges) -> String {
+    let source = match (list.told, list.proven) {
+        (Some(from), true) => format!(
+            "This device joined later and cannot check them. {from} says that their own signed messages prove them."
+        ),
+        (Some(from), false) => format!(
+            "This device joined later and knows of them from {from}. Nothing but the first person's device says so."
+        ),
+        (None, _) => "Nothing but that person's device says so.".into(),
+    };
     format!(
-        "After the move {} brought restrictions that nobody here had seen: {}. Nothing but that person's device says so.",
+        "After the move {} brought restrictions that nobody here had seen: {}. {source}",
         list.by,
         list.changes.join("; ")
     )
@@ -1522,6 +1531,18 @@ pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>)
         let Ok(runtime) = context.endpoint() else {
             continue;
         };
+        for space in runtime.endpoint().tell_late().await.unwrap_or_default() {
+            match runtime.sequencer_for(space).await {
+                Ok(client) => client.flush(),
+                Err(error) => rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Control,
+                    "what waits after a move cannot be told yet",
+                    space,
+                    outcome = error.outcome()
+                ),
+            }
+        }
         for space in runtime.endpoint().late_due().await.unwrap_or_default() {
             if let Err(error) = make_late(&runtime, space).await {
                 tracing::debug!(outcome = %error.outcome(), "late restrictions deferred");
