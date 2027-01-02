@@ -701,6 +701,7 @@ impl Client<'_> {
                 .filter(|s| *s != next)
                 .map(str::to_owned);
         }
+        let mut senders = BTreeMap::new();
         let mut waiting: Vec<String> = late.iter().skip(2).cloned().collect();
         for id in late.iter().take(2) {
             match self.event(id).await {
@@ -747,11 +748,13 @@ impl Client<'_> {
                     Ok(result) => result,
                     Err(error) => {
                         if error.outcome == Outcome::DecryptFailed
-                            && waiting.len() < 128
+                            && !waiting.iter().any(|held| held == id)
+                            && let Some(sender) = event["sender"].as_str().filter(|s| s.len() <= 256)
                             && !id.is_empty()
                             && id.len() <= 256
                             && !id.chars().any(char::is_control)
                         {
+                            senders.insert(id.to_owned(), sender.to_owned());
                             waiting.push(id.to_owned());
                         }
                         refused += 1;
@@ -799,7 +802,7 @@ impl Client<'_> {
             chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned,"receipt":receipt}));
         }
         Ok(Zeroizing::new(json_bytes(
-            &json!({"next":next,"from":end,"late":waiting,"chunk":chunk,"undecryptable":refused}),
+            &json!({"next":next,"from":end,"late":waiting,"senders":senders,"chunk":chunk,"undecryptable":refused}),
         )?))
     }
 }
