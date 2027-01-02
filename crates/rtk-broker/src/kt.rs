@@ -295,6 +295,32 @@ impl KtLog {
         *self.cosigned.lock().unwrap_or_else(|e| e.into_inner()) = Some(note);
     }
 
+    /// Where each of `changes` stands in the log, with the log's present head. Nothing while one of
+    /// them is not entered yet.
+    pub(crate) fn key_changes(
+        &self,
+        changes: &[[u8; 32]],
+        signer: &TransparencySigningKey,
+    ) -> BrokerResult<(CheckpointNote, Vec<rtk_kt::LoggedKeyChange>)> {
+        // The log may grow in between, and then a path leads to another head.
+        loop {
+            let note = self.checkpoint(signer)?;
+            let logged = self.with(|log| {
+                if log.head() != *note.head() {
+                    return Ok(None);
+                }
+                changes
+                    .iter()
+                    .map(|change| Ok(log.logged_key_change(change)?))
+                    .collect::<BrokerResult<Option<Vec<_>>>>()
+                    .map(|logged| Some(logged.unwrap_or_default()))
+            })?;
+            if let Some(logged) = logged {
+                return Ok((note, logged));
+            }
+        }
+    }
+
     /// A consistency proof from the head of size `size` (with `root`) to the current head.
     pub fn consistency(&self, old: &LogHead) -> BrokerResult<Vec<u8>> {
         self.with(|log| {
@@ -319,10 +345,15 @@ pub fn logged_principals(
     )?;
     let mut listed = std::collections::BTreeMap::new();
     for (_, update) in log.with(|log| Ok(log.updates(1)?))? {
-        let LookupIdentifier::Principal(principal) = update.identifier else {
+        let LogUpdate::Listing {
+            identifier: LookupIdentifier::Principal(principal),
+            entry,
+            ..
+        } = update
+        else {
             continue;
         };
-        listed.insert(principal, !update.entry.devices.is_empty());
+        listed.insert(principal, !entry.devices.is_empty());
     }
     Ok(listed)
 }
@@ -448,25 +479,15 @@ where
             // Each record is sealed for the place it takes, so it is made when its turn comes.
             let add = async |identifier, entry| {
                 let head = owner.kt.head();
-                let update = LogUpdate {
+                let update = LogUpdate::Listing {
                     identifier,
-                    entry,
+                    entry: Box::new(entry),
                     recorded_at: at,
                 };
                 let record = KtRecord::seal(&owner.keys, scope, head.size + 1, head.root, update)?;
-                let published = commit(&owner, scope, record).await;
-                if published.is_err() {
-                    // Whatever the journal holds now is visible to the next attempt.
-                    if let Err(error) = catch_up(&owner, scope).await {
-                        rtk_env::log::note!(
-                            Warn,
-                            rtk_env::log::Step::Journal,
-                            "the log of keys is not caught up after a failed publication",
-                            outcome = rtk_types::HasOutcome::outcome(&error)
-                        );
-                    }
-                }
-                published
+                commit(&owner, scope, record)
+                    .await?
+                    .ok_or(BrokerError::Failed("KT publication"))
             };
             if matches!(identifier, LookupIdentifier::Principal(_)) {
                 let (kt, named) = (owner.kt.clone(), entry.clone());
@@ -482,22 +503,130 @@ where
         .map_err(|_| BrokerError::Failed("KT publication"))?
 }
 
-/// Journal `record` and append it to the log.
+/// Journal `record` and append it to the log. The answer is there for a listing.
 async fn commit<P, J>(
     shared: &Arc<Shared<P, J>>,
     scope: Scope,
     record: KtRecord,
-) -> BrokerResult<LogAppend>
+) -> BrokerResult<Option<LogAppend>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let tip = journal(shared, scope, &record).await?;
-    rtk_env::failpoint!("broker.kt_after_journal")
-        .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
-    let appended = append(shared, record, tip).await?;
-    shared.kt.behind.store(false, Ordering::Release);
-    Ok(appended)
+    let committed = async {
+        let tip = journal(shared, scope, &record).await?;
+        rtk_env::failpoint!("broker.kt_after_journal")
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        let appended = append(shared, record, tip).await?;
+        shared.kt.behind.store(false, Ordering::Release);
+        Ok(appended)
+    }
+    .await;
+    if committed.is_err() {
+        // Whatever the journal holds now is visible to the next attempt.
+        if let Err(error) = catch_up(shared, scope).await {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Journal,
+                "the log of keys is not caught up after a failed publication",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
+        }
+    }
+    committed
+}
+
+/// Enter every change of this server's keys into its log (§7.6), once. The witnesses sign the log
+/// as a whole, so from then on they vouch for this change and no other. Members of a cluster enter
+/// what they know of each other too, because only one node writes the log at a time.
+async fn enter_key_changes<P, J>(shared: &Arc<Shared<P, J>>) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let mut changes: Vec<_> = shared.keys.retired().cloned().collect();
+    if let Some(federation) = &shared.federation {
+        changes.extend(federation.member_changes());
+    }
+    let changes = changes
+        .iter()
+        .map(crate::keys::KeyChange::digest)
+        .collect::<BrokerResult<Vec<_>>>()?;
+    let missing = |shared: &Shared<P, J>| {
+        shared.kt.with(|log| {
+            let mut missing = Vec::new();
+            for change in &changes {
+                if log.logged_key_change(change)?.is_none() {
+                    missing.push(*change);
+                }
+            }
+            Ok(missing)
+        })
+    };
+    // Another node may have entered them.
+    refresh(shared).await?;
+    if missing(shared)?.is_empty() {
+        return Ok(());
+    }
+    let scope = scope(&shared.keys)?;
+    let lock = shared.scope_lock(scope);
+    let _serial = lock.lock().await;
+    shared.kt.require_complete()?;
+    let held = shared.leases.held(scope).is_some();
+    if !held {
+        shared.kt.behind.store(true, Ordering::Release);
+    }
+    crate::authority::scope_lease(shared, scope).await?;
+    let entered = async {
+        catch_up(shared, scope).await?;
+        for change in missing(shared)? {
+            let head = shared.kt.head();
+            let update = LogUpdate::KeyChange {
+                change,
+                recorded_at: shared.now(),
+            };
+            let record = KtRecord::seal(&shared.keys, scope, head.size + 1, head.root, update)?;
+            commit(shared, scope, record).await?;
+        }
+        Ok(())
+    }
+    .await;
+    // Another node may have a change of its own to enter.
+    if shared.keys.cluster && !held {
+        shared.leases.release(scope);
+    }
+    entered
+}
+
+/// [`enter_key_changes`] until it is done. Nobody who pins witnesses follows this server before.
+pub(crate) fn keep_key_changes<P, J>(shared: &Arc<Shared<P, J>>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = shared.clone();
+    shared.tracker.clone().spawn(async move {
+        let mut told = false;
+        loop {
+            match enter_key_changes(&shared).await {
+                Ok(()) => return,
+                Err(error) if !told => {
+                    told = true;
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Broker,
+                        "this server's key change is not in its log yet, so whoever pins independent witnesses does not follow it",
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                () = shared.cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+        }
+    });
 }
 
 /// Append `record` to the log's journal scope, at the position it names.
@@ -542,7 +671,7 @@ async fn append<P, J>(
     shared: &Shared<P, J>,
     record: KtRecord,
     tip: JournalHead,
-) -> BrokerResult<LogAppend>
+) -> BrokerResult<Option<LogAppend>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -557,7 +686,20 @@ where
                     "the KT log differs from what its journal continues",
                 ));
             }
-            let result = log.append(update.identifier, update.entry, update.recorded_at)?;
+            let result = match update {
+                LogUpdate::Listing {
+                    identifier,
+                    entry,
+                    recorded_at,
+                } => Some(log.append(identifier, *entry, recorded_at)?),
+                LogUpdate::KeyChange {
+                    change,
+                    recorded_at,
+                } => {
+                    log.append_key_change(change, recorded_at)?;
+                    None
+                }
+            };
             kt.remember(tip);
             Ok(result)
         })

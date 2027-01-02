@@ -402,7 +402,8 @@ impl Attempt {
             claim_generation: Some(Generation(1)),
             ext_key: ExtKey(rtk_crypto::ext_key(&key, &effect, self.epoch)),
         };
-        call.passport = Signed::sign(call.passport.statement, &cell.key).unwrap();
+        let key = &cell.of(&call).key;
+        call.passport = Signed::sign(call.passport.statement, key).unwrap();
         call
     }
 }

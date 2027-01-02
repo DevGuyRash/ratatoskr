@@ -5925,7 +5925,7 @@ fn replaced_key_vouched<P, J>(
         return Ok(false);
     }
     let paths: Vec<crate::cut::CutProof> = wire::decode(&proof.vouched)?;
-    Ok(crate::cut::vouches(&paths, &proof.annotation, |key| {
+    let voucher = crate::cut::voucher(&paths, &proof.annotation, |key| {
         shared
             .keys
             .retired()
@@ -5933,7 +5933,8 @@ fn replaced_key_vouched<P, J>(
             .cloned()
             .or_else(|| shared.journals.former.change_from(key))
             .or_else(|| shared.federation.as_ref()?.change_from(key))
-    }))
+    });
+    Ok(voucher.is_some())
 }
 
 /// The sender of a relayed send or commit in `space` (§5.1), authenticated as its session would be: a current

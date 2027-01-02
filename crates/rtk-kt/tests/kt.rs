@@ -176,6 +176,64 @@ fn vrf_indexed_log_returns_proofs_and_consistency() {
     ));
 }
 
+/// §7.6. A change of the server's keys is an entry of its own. It proves where it stands and nothing
+/// else, and the directory goes on around it, also after a restart.
+#[test]
+fn a_key_change_stands_in_the_log_and_leaves_the_directory_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kt.db");
+    let open = || {
+        TransparencyLog::open(
+            "rtk.test/kt/1",
+            VrfKey::from_secret(&[9; 32]),
+            SqliteStore::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let vrf = VrfKey::from_secret(&[9; 32]).public_key();
+    let [principal, other] = [7, 8].map(|n| PrincipalId::from_bytes([n; 16]));
+    let mut log = open();
+    let change = [5; 32];
+    assert_eq!(log.logged_key_change(&change).unwrap(), None);
+    log.append(
+        LookupIdentifier::Principal(principal),
+        entry(principal),
+        Timestamp::from_millis(10),
+    )
+    .unwrap();
+    let old = log.head();
+    log.append_key_change(change, Timestamp::from_millis(20))
+        .unwrap();
+    let proof = log.consistency_proof(&old).unwrap();
+    verify_consistency(&old, &log.head(), &proof).unwrap();
+    let listed = |log: &TransparencyLog<SqliteStore>, identifier| {
+        let LookupResult::Found(found) = log.lookup(identifier).unwrap() else {
+            panic!("listed")
+        };
+        verify_lookup(&found, vrf).unwrap();
+    };
+    listed(&log, LookupIdentifier::Principal(principal));
+    let place = log.logged_key_change(&change).unwrap().unwrap();
+    place.verify(&log.head(), &change).unwrap();
+    assert!(place.verify(&log.head(), &[6; 32]).is_err());
+    assert!(place.verify(&old, &change).is_err());
+    log.append(
+        LookupIdentifier::Principal(other),
+        entry(other),
+        Timestamp::from_millis(30),
+    )
+    .unwrap();
+    let (head, place) = (log.head(), log.logged_key_change(&change).unwrap());
+    drop(log);
+
+    let log = open();
+    assert_eq!(log.head(), head);
+    assert_eq!(log.logged_key_change(&change).unwrap(), place);
+    place.unwrap().verify(&head, &change).unwrap();
+    listed(&log, LookupIdentifier::Principal(principal));
+    listed(&log, LookupIdentifier::Principal(other));
+}
+
 #[test]
 fn signed_checkpoint_and_witness_count_only_independent_timely_cosigs() {
     let log_key = log_key(1);

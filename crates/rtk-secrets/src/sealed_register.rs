@@ -35,12 +35,14 @@ impl Statement for SpendProposal {
 }
 
 /// Borrowed private proof input. No Debug or serialization of opened message bodies.
+#[derive(Clone, Copy)]
 pub struct SealedRegisterItem<'a> {
     pub annotation: &'a SignedAnnotation,
     pub body: SealedRegisterBody<'a>,
 }
 
 /// What one sequenced position of the space holds.
+#[derive(Clone, Copy)]
 pub enum SealedRegisterBody<'a> {
     /// A member's message: its signed header and, required for every `state` message and absent
     /// for all other kinds, the exact padded MLS plaintext the endpoint holds, never a caller's

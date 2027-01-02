@@ -312,8 +312,11 @@ impl Endpoint {
             }
             let mut items = Vec::new();
             let mut bytes = 0usize;
+            // Of what a replaced key signed, the custodian wants to see that it had vouched for it.
+            // While the server's answer is on its way, the page ends before the first such position.
+            let mut asked = 0u64;
             for seq in after.0.saturating_add(1)..=terminal.0 {
-                if items.len() == SPEND_PREFIX_ITEMS {
+                if items.len() == SPEND_PREFIX_ITEMS || asked == SPEND_PREFIX_ITEMS as u64 {
                     break;
                 }
                 let Some(held) = crate::receive::message(ctx.tx, space, Seq(seq))? else {
@@ -324,8 +327,16 @@ impl Endpoint {
                             &crate::store::seq_key(space, Seq(seq)),
                         )?
                         .ok_or_else(unreachable)?;
+                    let paths = crate::server_keys::paths(ctx, &notice.annotation)?;
+                    let Some(vouched) = paths.filter(|_| asked == 0) else {
+                        asked += 1;
+                        continue;
+                    };
                     let encoded = rtk_codec::to_vec(&notice.notice)?;
-                    let size = encoded.len().saturating_add(512);
+                    let size = encoded
+                        .len()
+                        .saturating_add(512)
+                        .saturating_add(rtk_codec::to_vec(&vouched)?.len());
                     if !items.is_empty() && bytes.saturating_add(size) > SPEND_PREFIX_BYTES {
                         break;
                     }
@@ -333,10 +344,17 @@ impl Endpoint {
                     items.push(SpendPrefixItem {
                         annotation: notice.annotation,
                         body: SpendPrefixBody::Notice(encoded),
+                        vouched,
                     });
                     continue;
                 };
-                let mut size = rtk_codec::to_vec(&(&held.header, &held.annotation))?.len();
+                let paths = crate::server_keys::paths(ctx, &held.annotation)?;
+                let Some(vouched) = paths.filter(|_| asked == 0) else {
+                    asked += 1;
+                    continue;
+                };
+                let mut size =
+                    rtk_codec::to_vec(&(&held.header, &held.annotation, &vouched))?.len();
                 let opening = if held.header.statement.kind == rtk_types::Kind::State {
                     let body = crate::receive::message_body(ctx.tx, space, Seq(seq))?
                         .ok_or_else(unreachable)?;
@@ -357,7 +375,11 @@ impl Endpoint {
                         header: Box::new(held.header),
                         opening,
                     },
+                    vouched,
                 });
+            }
+            if asked > 0 {
+                crate::server_keys::tell_asked(ctx, space);
             }
             Ok(items)
         })
@@ -375,6 +397,8 @@ const SPEND_PREFIX_BYTES: usize = 640 * 1024;
 pub struct SpendPrefixItem {
     pub annotation: rtk_proto::SignedAnnotation,
     pub body: SpendPrefixBody,
+    /// What a replaced key that signed the annotation had vouched for.
+    pub vouched: Vec<rtk_broker::cut::CutProof>,
 }
 /// A member message, with a `state` message's padded opening, or a broker notice's canonical
 /// encoding.
@@ -890,8 +914,11 @@ pub(crate) fn directory(ctx: &Ctx<'_>) -> Result<Option<DirectoryProof>> {
         return Ok(None);
     };
     let identity = ctx.identity()?;
-    Ok(proof
-        .verify(&ctx.inner.trust.broker)?
+    // One from before a change of the home's key proves nothing any more, until the next feed.
+    let Ok(check) = proof.verify(&ctx.inner.trust.broker) else {
+        return Ok(None);
+    };
+    Ok(check
         .listed(ctx.now)
         .is_some_and(|entry| {
             entry.org == identity.credential.statement.org

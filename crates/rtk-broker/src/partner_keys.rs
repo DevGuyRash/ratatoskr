@@ -2,10 +2,10 @@
 //!
 //! The configuration pins a partner by the key it had when the operator wrote the entry. A partner
 //! that changes its keys shows the signed changes when it connects ([`KeyNews`]), and serves them
-//! beside its public log. This server follows them by the rule that endpoints follow: both keys
-//! signed the change, enough independent witnesses of the partner's log signed its head under the
-//! new log key where the entry names such witnesses, and a second change away from the same key
-//! moves nobody.
+//! beside its public log. This server follows them by the one rule that endpoints and custodians
+//! follow too ([`KeyNews::follow`]): both keys signed the change, it goes on from the log that the
+//! entry pins, and where the entry names independent witnesses, the change stands in the log that
+//! they signed. A second change away from the same key moves nobody.
 //!
 //! Inside this server a partner keeps one name, whatever key it uses: the ID of the oldest key it
 //! was known by ([`Known::name`]). Links, routes, stored revocations and the mirrored journals are
@@ -21,7 +21,8 @@ use rtk_proto::BrokerId;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 
-use crate::keys::{KeyNews, ServerKeyRotation};
+use crate::keys::{KeyNews, PinnedLog, ServerKeyRotation};
+use crate::peer_trust::PeerKt;
 use crate::{BrokerError, BrokerResult};
 
 /// Beside the mirrored journals: whoever reads those with the server stopped needs it too.
@@ -37,11 +38,22 @@ pub(crate) struct Known {
     logs: Vec<ServerKeyRotation>,
 }
 
-/// A log as the entry of a partner pins it, for [`Known::check`].
-pub(crate) struct PinnedLog<'a> {
-    pub origin: &'a str,
-    pub key: TransparencyPublicKey,
-    pub witnesses: &'a rtk_kt::WitnessPolicy,
+/// A partner's entry, for [`PartnerKeys::follow`].
+pub(crate) struct Entry<'a> {
+    pub key: VerifyingKey,
+    /// The logs it pins.
+    pub logs: Vec<&'a PeerKt>,
+    /// Those of the lost server it stands in for (§18.4). Whoever pins witnesses for the one
+    /// follows the other on no weaker word.
+    pub lost: Vec<&'a PeerKt>,
+}
+
+/// The log of the organization whose people an appointed server serves (§18.4).
+pub(crate) struct HomeLog {
+    pub origin: String,
+    /// The key that the home's log had, where the home left its witnessed heads.
+    pub key: Option<TransparencyPublicKey>,
+    pub witnesses: Option<rtk_kt::WitnessPolicy>,
 }
 
 impl Known {
@@ -158,19 +170,20 @@ impl Known {
         Ok(any)
     }
 
-    /// Check `news` against the pinned `servers` and `logs`, all under their keys in use now, and
-    /// take what is new. False where it leads nowhere from any of them.
+    /// Check `news` against the pinned `servers`, each with its log, and the pinned `logs`, all
+    /// under their keys in use now, and take what is new. False where it leads nowhere from any of
+    /// them. Of a server without a pinned log both signatures are all there is to check.
     fn take(
         &mut self,
         news: &KeyNews,
-        servers: &[VerifyingKey],
+        servers: &[(VerifyingKey, Option<PinnedLog<'_>>)],
         logs: &[PinnedLog<'_>],
         now: rtk_types::Timestamp,
         max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<bool> {
         let mut any = false;
         for log in logs {
-            let steps = news.follow_log(&log.key, log.origin, log.witnesses, now, max_staleness)?;
+            let steps = news.follow_log(log, now, max_staleness)?;
             for step in steps {
                 let change = step.verified();
                 match self.log_from(&change.previous_log) {
@@ -183,8 +196,12 @@ impl Known {
                 }
             }
         }
-        for key in servers {
-            for step in news.line.since(key)? {
+        for (key, log) in servers {
+            let steps = match log {
+                Some(log) => news.follow(key, log, now, max_staleness)?,
+                None => news.line.since(key)?,
+            };
+            for step in steps {
                 let change = step.verified();
                 match self.server_from(&change.previous) {
                     Some(held) if held.verified() == change => {}
@@ -252,26 +269,54 @@ impl PartnerKeys {
     pub(crate) fn follow(
         &self,
         news: &KeyNews,
-        peers: &[&crate::federation::Peer],
+        peers: &[Entry<'_>],
         now: rtk_types::Timestamp,
         max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<bool> {
         let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
-        let servers: Vec<_> = peers
+        let pinned: Vec<Vec<(&PeerKt, TransparencyPublicKey)>> = peers
             .iter()
-            .map(|peer| known.newest(peer.key))
-            .filter(|key| news.line.names(&BrokerId::from_key(key)))
-            .collect();
-        let mut logs: Vec<PinnedLog<'_>> = Vec::new();
-        for kt in peers.iter().flat_map(|peer| peer.kt.values()) {
-            let key = known.newest_log(&kt.log_key);
-            if news.line.names_log(&key) {
-                logs.push(PinnedLog {
-                    origin: &kt.origin,
-                    key,
-                    witnesses: &kt.witnesses,
+            .map(|peer| {
+                let logs = peer.logs.iter().filter_map(|kt| {
+                    let key = known.newest_log(&kt.log_key);
+                    news.line.names_log(&key).then_some((*kt, key))
                 });
+                logs.collect()
+            })
+            .collect();
+        let logs: Vec<PinnedLog<'_>> = pinned
+            .iter()
+            .flatten()
+            .map(|(kt, key)| PinnedLog {
+                origin: &kt.origin,
+                key: Some(key),
+                witnesses: &kt.witnesses,
+            })
+            .collect();
+        let mut servers = Vec::new();
+        for (peer, own) in peers.iter().zip(&pinned) {
+            let key = known.newest(peer.key);
+            if !news.line.names(&BrokerId::from_key(&key)) {
+                continue;
             }
+            let log = own.first().map(|(kt, key)| PinnedLog {
+                origin: &kt.origin,
+                key: Some(key),
+                witnesses: &kt.witnesses,
+            });
+            let watched = || {
+                let mut pinned = peer.logs.iter().chain(&peer.lost);
+                pinned.any(|kt| !kt.witnesses.is_member_operated())
+            };
+            if log.is_none() && watched() {
+                note!(
+                    Warn,
+                    Step::Broker,
+                    "a partner server changed its key in a log that its entry does not pin, so no witness can confirm it. Get the signed change from its operator and name it in key_changes of the entry"
+                );
+                return Err(BrokerError::refused(Outcome::SignatureInvalid));
+            }
+            servers.push((key, log));
         }
         if servers.is_empty() && logs.is_empty() {
             // Told apart for the operator: a stranger, or somebody with a key that was replaced.
@@ -298,21 +343,23 @@ impl PartnerKeys {
 
     /// Follow the home server of a conversation that this server was appointed to (§18.4), from
     /// `pinned`, the newest key known here. A device brings the changes with its home's receipt.
-    /// The log's witnesses are those of this server's own organization, which is the home's.
+    /// The log's witnesses are those that saw the home's journals, or else those of this server.
     pub(crate) fn follow_home(
         &self,
         news: &KeyNews,
         pinned: &VerifyingKey,
-        (origin, witnesses): &(String, Option<rtk_kt::WitnessPolicy>),
+        home: &HomeLog,
         now: rtk_types::Timestamp,
         max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<bool> {
         let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        let log = home.witnesses.as_ref().map(|witnesses| PinnedLog {
+            origin: &home.origin,
+            key: home.key.as_ref(),
+            witnesses,
+        });
         self.keep(&mut known, |next| {
-            if let Some(witnesses) = witnesses {
-                news.follow(pinned, origin, witnesses, now, max_staleness)?;
-            }
-            next.take(news, &[*pinned], &[], now, max_staleness)
+            next.take(news, &[(*pinned, log)], &[], now, max_staleness)
         })
     }
 
@@ -385,7 +432,11 @@ mod tests {
             followed.follow_home(
                 news,
                 &first,
-                &(log.to_owned(), Some(witnesses.clone())),
+                &HomeLog {
+                    origin: log.to_owned(),
+                    key: Some(home.transparency_key()),
+                    witnesses: Some(witnesses.clone()),
+                },
                 rtk_env::SystemClock.now(),
                 DurationMs::from_hours(1),
             )
@@ -403,5 +454,98 @@ mod tests {
         );
         let again = PartnerKeys::open(state.path()).unwrap();
         assert_eq!(again.with(|known| known.newest(first)), second);
+    }
+    /// §7.6. Independent witnesses have to confirm the change itself. What they signed of the
+    /// genuine head says nothing of a log key that a thief of the old file puts beside it.
+    #[test]
+    fn a_thief_cannot_borrow_the_word_of_the_witnesses() {
+        use rtk_kt::{Cosignature, IndependenceStatement, NoteRole, TransparencySigningKey};
+        let [own, copied] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let home = keys(own.path());
+        std::fs::copy(
+            own.path().join("broker.seed"),
+            copied.path().join("broker.seed"),
+        )
+        .unwrap();
+        let now = rtk_env::SystemClock.now();
+        let cosigner = |seed: u8| {
+            TransparencySigningKey::from_seed(format!("w{seed}"), NoteRole::Witness, &[seed; 32])
+                .unwrap()
+        };
+        let record = |seed: u8| {
+            let declares = rtk_crypto::SigningKey::generate(
+                &mut rtk_crypto::SeededRng::from_seed([seed; 32]),
+                rtk_crypto::KeyClass::Witness,
+            );
+            rtk_kt::WitnessRecord {
+                name: format!("w{seed}"),
+                public_key: cosigner(seed).public_key(),
+                declared_operator: format!("op{seed}"),
+                declared_infrastructure: format!("infra{seed}"),
+                cosigning_endpoint: format!("https://w{seed}.example"),
+                independence: IndependenceStatement {
+                    controlling_entity: format!("op{seed}"),
+                    administrators: vec![format!("admin{seed}")],
+                    hosting_account: format!("host{seed}"),
+                    state_backend: format!("state{seed}"),
+                    infrastructure: vec![format!("infra{seed}")],
+                },
+                declaration_key: declares.verifying_key(),
+                declaration_signature: None,
+            }
+            .sign_declaration(&declares)
+            .unwrap()
+        };
+        let witnesses = rtk_kt::WitnessPolicy::new(
+            2,
+            vec![record(1), record(2), record(3)],
+            record(90).independence,
+        )
+        .unwrap();
+        // What the log shows to everybody: its head under the first key, signed by two witnesses.
+        let head = rtk_kt::LogHead {
+            origin: LOG.to_owned(),
+            size: 3,
+            root: [7; 32],
+        };
+        let mut genuine = rtk_kt::CheckpointNote::sign(head.clone(), home.kt_log()).unwrap();
+        for seed in [1, 2] {
+            let key = cosigner(seed);
+            let signed = Cosignature::sign(&key, &genuine, now)
+                .unwrap()
+                .to_note_signature(&key.public_key());
+            genuine = genuine.with_signature(signed).unwrap();
+        }
+
+        // The thief changes the copied keys, and only adds a signature of its own to that head.
+        let line = change(copied.path()).line;
+        let added = rtk_kt::CheckpointNote::sign(head, keys(copied.path()).kt_log()).unwrap();
+        let news = KeyNews {
+            line,
+            head: genuine
+                .with_signature(added.signatures()[0].clone())
+                .unwrap(),
+            logged: Vec::new(),
+        };
+        let pinned = home.verifying_key();
+        let hour = DurationMs::from_hours(1);
+        let log = PinnedLog {
+            origin: LOG,
+            key: Some(&home.transparency_key()),
+            witnesses: &witnesses,
+        };
+        let followed = news.follow(&pinned, &log, now, hour);
+        assert!(followed.is_err(), "no witness ever saw this change");
+        // Nor does a server that the members appointed take it from the home's feed.
+        let state = tempfile::tempdir().unwrap();
+        let log = HomeLog {
+            origin: LOG.to_owned(),
+            key: Some(home.transparency_key()),
+            witnesses: Some(witnesses.clone()),
+        };
+        let followed = PartnerKeys::open(state.path()).unwrap();
+        let taken = followed.follow_home(&news, &pinned, &log, now, hour);
+        assert_eq!(taken.unwrap_err().outcome(), Outcome::SignatureInvalid);
+        assert_eq!(followed.with(|known| known.newest(pinned)), pinned);
     }
 }

@@ -2906,6 +2906,51 @@ async fn a_custodian_takes_current_voters_from_the_signed_grants() {
     }
 }
 
+/// §18.4. Nobody signed which server a secret's space began at: the device that handed the secret
+/// over names it. A secret that names another server than the rest of its space does not let that
+/// server lead them all away.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secrets_that_name_different_servers_follow_neither() {
+    use rtk_custodian::{protocol::GateAnswer, serve::answer_gate};
+    let env = Env::new();
+    let custodian = Custodian::open(env.config()).await.unwrap();
+    let server =
+        || rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let (home, other, successor) = (server(), server(), server());
+    custodian.pin_feed(home.verifying_key()).unwrap();
+    let creator = Creator::new(1);
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], b"done".to_vec())).await;
+    let give = async |named: &rtk_crypto::SigningKey| {
+        let (p, _) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+        let value = data_encoding::HEXLOWER.encode(&random32());
+        let payload = import_payload(&custodian, &creator, &p, value.as_bytes(), env.now()).await;
+        let mut facts = creator.facts(rtk_proto::IngestOrigin::Import);
+        facts.sequencer = Some(named.verifying_key());
+        custodian.accept(payload, facts).await.unwrap();
+    };
+    let query = rtk_proto::endpoint_feeds::FeedQuery {
+        control_after: None,
+        nonce: random32(),
+        device: device_of(1),
+        spaces: vec![space()],
+        cursors: vec![],
+    };
+    let follow = |from: &rtk_crypto::SigningKey| {
+        let fixture = AppointmentFixture::new(from, &successor);
+        fixture.follow(&query, env.now(), from, &successor, &[1, 2], None)
+    };
+    give(&other).await;
+    give(&home).await;
+    for from in [&other, &home] {
+        assert_eq!(
+            answer_gate(&custodian, follow(from)).await,
+            GateAnswer::Refused(Outcome::PolicyInputStale)
+        );
+    }
+}
+
 /// §18.4, §7.11. A space's server is replaced by its members' votes. The custodian, which was set up
 /// with the former one, takes no word for that but the votes of those the former server's last page
 /// names. The secret is then used on the successor's word, and never again on the former one's, also
