@@ -161,6 +161,17 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         reviewer.certificate.statement.device,
         &reviewer_key,
     );
+    let confirmation = Signed::sign(
+        CeremonyConfirmation {
+            confirmed_at: reviewed
+                .reviewed_at
+                .checked_sub(DurationMs::from_millis(500))
+                .unwrap(),
+            ..confirmation.statement
+        },
+        &reviewer_key,
+    )
+    .unwrap();
     let authorship = Signed::sign(
         ManifestAuthorship {
             author: operator,
