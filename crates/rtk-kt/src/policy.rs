@@ -193,11 +193,13 @@ pub fn evaluate_observed_freshness(
         return Err(KtError::SignatureInvalid);
     }
     note.verify_log_signature(log_key)?;
+    policy.check_signatures(note)?;
     if let Some(old) = previous {
         if old.head().origin != origin {
             return Err(KtError::SignatureInvalid);
         }
         old.verify_log_signature(log_key)?;
+        policy.check_signatures(old)?;
         if old.head().size > note.head().size {
             return Ok(KtFreshness::Stale {
                 reason: StaleReason::ReplayedHead,
@@ -222,6 +224,7 @@ pub fn evaluate_observed_freshness(
             for (name, observed, proof) in direct {
                 if observed.head().origin != origin
                     || observed.verify_log_signature(log_key).is_err()
+                    || policy.check_signatures(observed).is_err()
                 {
                     continue;
                 }

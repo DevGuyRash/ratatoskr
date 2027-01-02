@@ -81,7 +81,7 @@ fn cosig_v1_message(t: u64, text: &[u8]) -> Vec<u8> {
 //                     vk.verify_strict(&cosig_v1_message(t, text), &sig[8..])
 ```
 
-Count witnesses one at a time: build a separate `VerifierList` holding only witness `w`, call `note.verify` with it, and count `w` when the call returns `Ok`. Then apply the §7.6 independence rule to the counted set. A single `VerifierList` of every witness is wrong here. `Note::verify` fails the whole note when any line under a known (name, id) is bad. The probe shows that one forged line appended by a broker would otherwise discard every valid cosignature.
+The current reader follows [C2SP signed-note v1.0.0](https://github.com/C2SP/C2SP/blob/signed-note/v1.0.0/signed-note.md). It verifies every line matching a pinned name and key ID before counting a quorum. A bad line rejects the entire note, even alongside a valid signature from the same key. A broker can therefore spoil the note it supplies. Direct observations are checked separately, so a spoiled response cannot discard another witness’s independently supplied note. A valid but stale signature contributes nothing to a fresh quorum.
 
 ## 3. tlog-witness `add-checkpoint`
 
