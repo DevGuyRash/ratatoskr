@@ -2409,7 +2409,7 @@ async fn an_agent_runs_a_command_of_its_choice_over_ssh_without_the_key() {
     let wrapped = {
         let pair = ssh_key::private::Ed25519Keypair::from_seed(&seed);
         ssh_key::PrivateKey::from(pair)
-            .encrypt(&mut rand_core::OsRng, "horse")
+            .encrypt(&mut rand_core::OsRng as &mut dyn rtk_crypto::Rng, "horse")
             .unwrap()
             .to_openssh(ssh_key::LineEnding::LF)
             .unwrap()
