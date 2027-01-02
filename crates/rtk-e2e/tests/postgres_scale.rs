@@ -625,6 +625,7 @@ async fn e1_requires_a_live_quorum_configuration() {
         message_with(header, space, 0, b"reserve")
     };
     let usage = |send: &SendMessage, actual| BudgetSettle {
+        approvals: None,
         space,
         ledger: "compute".into(),
         request: send.header.statement.request_id,

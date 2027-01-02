@@ -20,6 +20,7 @@ pub mod audit;
 mod endpoint;
 mod journal_sqlite;
 mod label_records;
+pub mod layout;
 #[cfg(feature = "object-journal")]
 mod object_journal;
 #[cfg(feature = "object-journal")]
@@ -93,7 +94,9 @@ pub enum AppendOutcome {
 
 /// Primary records include signed retention controls. Unmarked development
 /// databases predate their current representation (§19).
-pub const PRIMARY_LAYOUT: i32 = 1;
+pub const PRIMARY_LAYOUT: i32 = 1 + layout::PRIMARY_STEPS.len() as i32;
+/// Independent journal databases have their own migration history.
+pub const JOURNAL_LAYOUT: i32 = 1 + layout::JOURNAL_STEPS.len() as i32;
 
 /// Errors shared by the storage traits. Backend details are intentionally reduced to a stable
 /// typed outcome; callers must never infer success from an unavailable or ambiguous write.

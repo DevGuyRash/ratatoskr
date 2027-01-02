@@ -591,7 +591,19 @@ fn an_existing_server_moves_its_journals_into_a_store_and_comes_back() {
     let (_, between, _, _) = old.enroll_person();
     between.stop();
     running.stop();
+    // A direct broker start can read broker.toml before waiting on the
+    // mover's lock. It must not open the old journals once the switch lands.
+    let stale = rtk_broker::BrokerConfig::load(&configuration).unwrap();
     succeeds(&old.machine, "journals", &old.directory, &to);
+    let refusal = store
+        ._runtime
+        .block_on(rtk_broker::launch(&stale, false))
+        .err()
+        .unwrap();
+    assert!(
+        refusal.to_string().contains("journals changed"),
+        "{refusal}"
+    );
     let (again, said) = step(&old.machine, "journals", &old.directory, &to);
     assert!(!again && said.contains("already"), "{said}");
     for file in ["authority.db", "evidence.db"] {

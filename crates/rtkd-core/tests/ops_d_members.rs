@@ -2401,6 +2401,128 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     approved_copy(false).await;
 }
 
+/// PRD §3.4 path 4, §3.5, §6.6: an ordinary member that sends what it reads to a service of the host
+/// makes the host a reader of its space. A space that lets its host read nothing gives no copy
+/// there, whatever grant the sender holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cross_post_is_refused_where_a_member_declares_a_service_of_the_host() {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let team = Team::new().await;
+    let alice = &team.alice.endpoint;
+    let destination = alice
+        .create_space(
+            team.pki.template(SpaceTemplate::Community),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    join(&team.pki, &team.alice, &team.a, &team.bob, destination).await;
+    let place = alice.space_info(destination).await.unwrap();
+    let id = alice
+        .publish_derivative_consent(team.space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "not for the host".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let id = alice.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let source = alice.sent_ref(id).await.unwrap();
+    let grant = AuthorityRules {
+        export_grants: vec![rtk_sdk::ExportGrant {
+            right: Right::new("declassify").unwrap(),
+            source_thread: Some(team.thread),
+            destination,
+            audience: place.members.clone(),
+            issued_at: team.pki.now(),
+            expiry: team.pki.now().saturating_add(DurationMs::from_mins(30)),
+        }],
+        ..Default::default()
+    };
+    let id = alice
+        .publish_authority(team.space, team.alice.principal, grant)
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let (a, b) = team.sockets().await;
+    let copy = |key| MessageCopyRequest {
+        separate_export: false,
+        sources: vec![source],
+        destination,
+        thread: Some(place.main_thread),
+        idempotency_key: RequestId::from_bytes([key; 16]),
+    };
+    // Nobody there sends anything to the host yet: only the human approval is missing.
+    let reply = a.call::<ops::MessageCrossPost>(&copy(111)).await.reply;
+    assert!(
+        matches!(
+            reply,
+            Reply::Reported {
+                outcome: Outcome::CeremonyRequired,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+
+    let allowed = AuthorityRules {
+        host_exports: true,
+        ..Default::default()
+    };
+    let id = alice
+        .publish_authority(destination, team.bob.principal, allowed)
+        .await
+        .unwrap();
+    let seq = team.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.bob.endpoint, || async {
+        let info = team.bob.endpoint.space_info(destination).await.unwrap();
+        info.cursor >= seq
+    })
+    .await;
+    let host: rtk_types::OperatingParty = "Example Host".parse().unwrap();
+    let mut model = Destination {
+        id: DestinationId([0; 16]),
+        name: "the host's model".into(),
+        kind: DestinationKind::ModelProvider {
+            fallback: false,
+            speech_or_realtime: false,
+        },
+        placement: Placement::Service {
+            operator: Some(host.clone()),
+            infrastructure: None,
+        },
+    };
+    model.id = model.expected_id().unwrap();
+    let id = team
+        .bob
+        .endpoint
+        .publish_gateway_inventory(destination, vec![model], [host].into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.space_info(destination).await.unwrap().cursor >= seq
+    })
+    .await;
+    let label = alice.space_info(destination).await.unwrap().label_text;
+    assert!(label.contains("host-operated the host's model"), "{label}");
+    refused(
+        a.call::<ops::MessageCrossPost>(&copy(112)).await,
+        Outcome::PolicyDenied,
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_an_explicit_separately_approved_export_outlives_source_burn() {
     approved_copy(true).await;

@@ -13,7 +13,7 @@
 
 use rtk_codec::Limits;
 use rtk_mls::{KvError, MlsKv};
-use rtk_store::{EndpointStore, StoreError};
+use rtk_store::{EndpointStore, StoreError, layout::Schema};
 use rtk_types::{Outcome, Seq, SpaceId};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -24,10 +24,12 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, SdkError};
 
-// Includes files beside the database. Revision 3 uses bare IDs in filenames.
-// Revision 4 requires the signed retention-floor control in stored messages.
-// Revision 5 separates saved E2 inputs from the evidence log and indexes their expiry.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b05;
+// The first released layout includes the adjacent files. Development revisions
+// used a different namespace and are never treated as release numbers.
+const ENDPOINT_STEPS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS request_origins ON sdk_records(substr(key,17)) WHERE kind='request'",
+];
+const ENDPOINT_LAYOUT: i32 = 1 + ENDPOINT_STEPS.len() as i32;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -40,7 +42,6 @@ CREATE TABLE IF NOT EXISTS sdk_records(
     secret BLOB,
     PRIMARY KEY(kind, key)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS request_origins ON sdk_records(substr(key,17)) WHERE kind='request';
 ";
 
 /// Decoding limits for the endpoint's own records: large, but bounded.
@@ -329,7 +330,10 @@ pub(crate) struct Db {
 }
 
 // Only a new, empty store may acquire the current marker (§4.2, §22.8).
-fn has_layout(db: &rusqlite::Connection) -> Result<bool> {
+fn layout(db: &rusqlite::Connection) -> Result<Option<i32>> {
+    if !db.table_exists(None, "sdk_records")? {
+        return Ok(None);
+    }
     let marker: Option<Vec<u8>> = db
         .query_row(
             "SELECT value FROM sdk_records WHERE kind=?1 AND key=?2",
@@ -338,13 +342,17 @@ fn has_layout(db: &rusqlite::Connection) -> Result<bool> {
         )
         .optional()?;
     if let Some(bytes) = marker {
-        if stored::<u32>(kind::SINGLETON, &bytes)? == ENDPOINT_LAYOUT {
-            return Ok(true);
+        let version = stored::<u32>(kind::SINGLETON, &bytes)?;
+        if matches!(version, 0 | 0x5254_4b01..=0x5254_4b05) {
+            return Err(SdkError::IncompatibleInstallation);
         }
+        return Ok(Some(
+            Schema::Endpoint.validate(i64::from(version), ENDPOINT_LAYOUT)?,
+        ));
     } else if !db.query_row("SELECT EXISTS(SELECT 1 FROM sdk_records)", [], |row| {
         row.get::<_, bool>(0)
     })? {
-        return Ok(false);
+        return Ok(None);
     }
     Err(SdkError::IncompatibleInstallation)
 }
@@ -358,9 +366,7 @@ impl crate::Endpoint {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         // An interrupted first setup can leave a database without SDK tables.
-        if db.table_exists(None, "sdk_records")? {
-            has_layout(&db)?;
-        }
+        layout(&db)?;
         Ok(())
     }
 }
@@ -371,16 +377,27 @@ impl Db {
             store,
             gate: device_gate(device_key),
         };
-        db.txn(|tx| {
+        let migration = db.txn(|tx| {
+            let version = layout(tx.raw())?;
             tx.raw().execute_batch(SCHEMA)?;
-            if !has_layout(tx.raw())? {
-                tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &ENDPOINT_LAYOUT)?;
+            if version.is_none() {
+                tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &1_u32)?;
+            }
+            let migration = Schema::Endpoint.start(version.unwrap_or(1), ENDPOINT_LAYOUT);
+            for to in migration.steps() {
+                tx.raw().execute_batch(ENDPOINT_STEPS[(to - 2) as usize])?;
+                tx.put(kind::SINGLETON, RECORD_VERSION_KEY, &(to as u32))?;
+                if layout(tx.raw())? != Some(to) {
+                    return Err(SdkError::IncompatibleInstallation);
+                }
+                migration.step(to);
             }
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            Ok(())
+            Ok(migration)
         })?;
+        migration.committed();
         Ok(db)
     }
 

@@ -1784,6 +1784,7 @@ impl Client {
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
             authority,
+            home: None,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;
@@ -3064,6 +3065,7 @@ impl Https {
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
             authority: None,
+            home: None,
         };
         let reply = send(
             &mut sender,

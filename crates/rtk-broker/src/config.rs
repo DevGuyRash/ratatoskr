@@ -21,6 +21,12 @@ pub const MAX_PARTNER_LIST: usize = 1024 * 1024;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    // A direct start can read the old file before it waits for a journal move.
+    #[serde(skip)]
+    source: Option<PathBuf>,
+    /// Unnumbered operator files use the original grammar.
+    #[serde(default)]
+    pub format_version: Option<u32>,
     /// Operator limits for the broker's outgoing webhooks.
     #[serde(default)]
     pub webhooks: WebhookConfig,
@@ -86,7 +92,8 @@ impl BrokerConfig {
     pub fn load(path: &Path) -> BrokerResult<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| BrokerError::Config(format!("cannot read {}: {e}", path.display())))?;
-        let config = Self::parse(&text)?;
+        let mut config = Self::parse(&text)?;
+        config.source = Some(path.to_owned());
         // A personal broker.toml travels with the installation. A separate
         // authority/enrollment-broker.toml intentionally lives elsewhere.
         if config.state.embedded && path.ends_with("broker.toml") {
@@ -111,6 +118,24 @@ impl BrokerConfig {
         Ok(config)
     }
 
+    /// Check the journal selection again under the state directory lock.
+    pub(crate) fn check_journals(&self) -> BrokerResult<()> {
+        if let Some(path) = &self.source
+            && Self::load(path)?.journal.targets()? != self.journal.targets()?
+        {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "the configured journals changed while waiting for the broker lock",
+                object_store = self.journal.object_store.is_some()
+            );
+            return Err(BrokerError::Config(
+                "the journals changed, restart with the current configuration".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The security bounds that `[bounds]` states. One that this server follows nothing of is refused,
     /// so that no setting is without effect.
     pub fn security_bounds(&self) -> BrokerResult<rtk_types::SecurityBounds> {
@@ -133,6 +158,15 @@ impl BrokerConfig {
     }
 
     fn validate(&self) -> BrokerResult<()> {
+        match self.format_version {
+            None | Some(1) => {}
+            Some(0) => return Err(BrokerError::Config("invalid configuration format".into())),
+            Some(_) => {
+                return Err(
+                    rtk_store::StoreError::Newer("This broker configuration".into()).into(),
+                );
+            }
+        }
         self.limits.validate()?;
         self.security_bounds()?;
         if self
@@ -433,6 +467,7 @@ pub struct JournalConfig {
 }
 
 /// Where a valid configuration keeps the journals.
+#[derive(PartialEq, Eq)]
 pub(crate) enum JournalTargets<'a> {
     ObjectStore(&'a ObjectStoreConfig),
     Separate {

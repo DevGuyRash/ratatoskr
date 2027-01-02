@@ -418,8 +418,18 @@ where
         for (id, (_, until)) in wire::decode::<crate::ping_hook::Index>(&bytes)? {
             if shared.now() < until {
                 shared.member_hooks.open_ingest(id, kept);
-            } else if let Ok((_, hook)) = load(shared, kept, id).await {
-                forget(shared, hook.place(kept), id).await?;
+            } else {
+                match load(shared, kept, id).await {
+                    Ok((_, hook)) => forget(shared, hook.place(kept), id).await?,
+                    Err(error) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Delivery,
+                        "could not read an expired ingest registration for cleanup",
+                        space = kept,
+                        registration = id,
+                        outcome = error.outcome()
+                    ),
+                }
             }
         }
     }

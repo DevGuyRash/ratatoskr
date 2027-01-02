@@ -488,6 +488,7 @@ impl Custodian {
                         handle,
                         use_name: crate::settle::EXCHANGE.to_owned(),
                         pair: spec.twin.as_ref().map(|_| Default::default()),
+                        change: None,
                         created: None,
                         caller: creator.principal,
                         class: rtk_proto::ExternalClass::E3,

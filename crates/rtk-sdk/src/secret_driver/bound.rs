@@ -184,9 +184,9 @@ pub async fn approved(
     Ok(ready)
 }
 
-/// Requests that a person was asked to approve and nobody claimed yet, by what they are for and
-/// their identity. A cancelled run and a restarted daemon leave them behind, and the same run finds
-/// the answer there.
+/// Requests that a person was asked to approve and that have not done anything yet, by what they are
+/// for and their identity. A cancelled run and a restarted daemon leave them behind, and the same run
+/// finds the answer there.
 const ASKED: &str = "secret-approval-asked";
 
 fn asked_key(purpose: &[u8; 32], request: RequestId) -> [u8; 48] {
@@ -211,7 +211,7 @@ pub async fn keep_asked(
         .await
 }
 
-/// `request` is about to be claimed: it serves this once.
+/// `request` has run: it serves its purpose once.
 pub async fn forget_asked(
     endpoint: &Endpoint,
     purpose: [u8; 32],

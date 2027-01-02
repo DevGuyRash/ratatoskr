@@ -1,5 +1,7 @@
 # age for link boxes (spec 11 §2.10, PRD §13.4–13.10)
 
+The probe below describes earlier releases. See [the dependency record](../DEPENDENCIES.md) for current versions and integration decisions.
+
 Every claim below was compiled and run unless it is marked *(source)*. Probes:
 
 - `probes/age-linkbox/`: age 0.11.5. `src/main.rs`, recorded run in `probe-output.txt`, the R2 opener `r2-open-l2.sh`, and the repo's `deny.toml`.

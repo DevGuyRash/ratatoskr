@@ -576,6 +576,12 @@ pub(crate) async fn prepare(
             consistency,
         };
         let evidence = accept(&mut channel, &config.trust, &record, &artifact, now)?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Process,
+            "release accepted before replacing the installed file"
+        );
+        rtk_env::failpoint!("release.accepted").map_err(domain)?;
         let mut pending = tempfile::NamedTempFile::new_in(directory(&destination))?;
         use std::io::Write;
         #[cfg(unix)]

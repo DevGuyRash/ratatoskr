@@ -541,6 +541,18 @@ impl Sessions {
                 retry_after: DurationMs::from_millis(shared.rates.sessions.per_ms),
             });
         }
+        if !shared.appointed.is_empty()
+            && let Some(home) = &prove.home
+            && let Ok(home) = decode(home)
+        {
+            crate::succession::switch::hear_probation(
+                shared,
+                &home,
+                &certificate,
+                credential.org,
+                now,
+            );
+        }
         let probationary = shared
             .probationary(credential.org, credential.principal_id)
             .await?;
@@ -3580,21 +3592,6 @@ where
             let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
                 caller,
                 settle,
-                approvals_through: None,
-                approvals: None,
-                reply,
-            })
-            .await?;
-            Ok(vec![Frame::wrap(0, &result)?])
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
-            let approved: wire::ApprovedBudgetSettle = frame.open()?;
-            let space = handle(shared, approved.operation.space);
-            let result = ask_session(session, retry, space, |reply| Command::BudgetSettle {
-                caller,
-                settle: approved.operation,
-                approvals_through: approved.approvals_through,
-                approvals: Some(approved.approvals),
                 reply,
             })
             .await?;
@@ -5635,13 +5632,6 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => {
             let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;
             query.statement.space
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::APPROVED_BUDGET_SETTLE) => {
-            frame
-                .open::<wire::ApprovedBudgetSettle>()
-                .ok()?
-                .operation
-                .space
         }
         (caps::SIGNATURE_BINDING, core_ops::SEND) => {
             frame.open::<SendMessage>().ok()?.header.statement.space

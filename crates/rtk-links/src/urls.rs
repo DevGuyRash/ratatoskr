@@ -82,7 +82,7 @@ pub struct Fragment {
 impl Fragment {
     pub fn generate(origin: Origin) -> Self {
         Self {
-            identity: age::x25519::Identity::generate(),
+            identity: rtk_crypto::classic_age_identity(),
             origin,
         }
     }

@@ -37,7 +37,8 @@
 //!
 //! Whether a service has served is its own word, written before it acts for anyone
 //! ([`Installation::mark_serving`](super::Installation::mark_serving)), so a restart of the machine
-//! in 6 decides it as this run would have.
+//! in 6 decides it as this run would have. If a marker cannot be read, the installer
+//! stops before rollback. Once it can be read, the next run repeats the decision.
 //!
 //! Going back can end after each of its steps too, and each can be repeated:
 //!
@@ -870,12 +871,19 @@ impl SystemInstaller {
         if upgrade.is_none() {
             // Once a service of a first installation served, there is something to keep: it stays
             // installed, and the next run is an upgrade that saves it.
-            if receipt.progress != Progress::Complete
-                || served(root, &services, &receipt.attempt).is_empty()
-            {
-                if live {
-                    manager::halt(root, &services);
+            if receipt.progress == Progress::Complete {
+                if !served(root, &services, &receipt.attempt)?.is_empty() {
+                    return Err(error);
                 }
+                if live {
+                    manager::stop(root, &services)?;
+                }
+            } else if live {
+                manager::halt(root, &services);
+            }
+            if receipt.progress != Progress::Complete
+                || served(root, &services, &receipt.attempt)?.is_empty()
+            {
                 receipt.progress = Progress::Installing;
                 write_receipt(root, &receipt)?;
             }
@@ -1178,11 +1186,11 @@ fn settle(root: &Path) -> Result<Settled> {
     let whole = |stay: &BTreeSet<Service>| {
         current.progress == Progress::Complete && stay.len() == services.len()
     };
-    let mut stay = served(root, &services, &current.attempt);
+    let mut stay = served(root, &services, &current.attempt)?;
     if live && !whole(&stay) {
         // One that is just starting may serve until it is stopped.
         manager::stop(root, &services)?;
-        stay = served(root, &services, &current.attempt);
+        stay = served(root, &services, &current.attempt)?;
         if whole(&stay) {
             give_up_undo(root)?;
             manager::start(root, &services)?;
@@ -1336,13 +1344,32 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt, back: &BTreeSet<Service
     }
     for (path, digest) in restored() {
         match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
-            Ok(bytes) if hex(rtk_crypto::sha256(&bytes)) != *digest => {
-                return Err(Error::denied(
-                    "a file of the previous version did not come back; its stores are kept",
-                ));
+            Ok(bytes) => {
+                let actual = hex(rtk_crypto::sha256(&bytes));
+                if actual == *digest {
+                    continue;
+                }
+                // No saved copy and the failed build's file still here:
+                // the previous installation was missing this file. Restore
+                // that absence, never remove an administrator's edit.
+                if failed.files.get(path) != Some(&actual) {
+                    return Err(Error::denied(
+                        "a file of the previous version did not come back; its stores are kept",
+                    ));
+                }
+                let target = within(root, path);
+                remove(&target)?;
+                sync_parent(&target)?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Process,
+                    "removed a replacement for a previously missing installation file",
+                    from = true,
+                    to = false
+                );
             }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            read => drop(read?),
+            Err(error) => return Err(error),
         }
     }
     point("install.stores_back")?;
@@ -1437,7 +1464,7 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     remove_tree(&saved_state(root))?;
     mkdir(&saved_state(root), 0o700)?;
     for (state, copy) in stores(root, services) {
-        if state.exists() {
+        if state.try_exists()? {
             manager::copy_tree(&state, &copy)?;
         }
     }
@@ -1448,7 +1475,7 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
 /// deleted, so that until it is in place it is still where the next run looks for it.
 fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     for (state, copy) in stores(root, services) {
-        if !copy.exists() {
+        if !copy.try_exists()? {
             continue;
         }
         remove_tree(&state)?;

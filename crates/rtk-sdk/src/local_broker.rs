@@ -103,6 +103,8 @@ fn tls_identities(directory: &Path) -> Result<()> {
                 // Moved already, where the last start ended in between.
                 if next.try_exists().map_err(io)? {
                     std::fs::rename(next, directory.join(format!("{TLS}{file}"))).map_err(io)?;
+                    // Persist each promotion before moving the completion marker.
+                    rtk_crypto::private_fs::sync_directory(directory).map_err(io)?;
                 }
             }
         } else {
@@ -125,8 +127,17 @@ fn new_identity(directory: &Path, name: &str) -> Result<()> {
     let der_key = zeroize::Zeroizing::new(generated.signing_key.serialize_der());
     let [der, pem, key_der, key_pem] =
         TLS_FILES.map(|file| directory.join(format!("{name}{file}")));
-    std::fs::write(der, generated.cert.der()).map_err(io)?;
-    std::fs::write(pem, generated.cert.pem()).map_err(io)?;
+    use std::io::Write;
+    let pem_cert = generated.cert.pem();
+    for (path, bytes) in [
+        (der, generated.cert.der().as_ref()),
+        (pem, pem_cert.as_bytes()),
+    ] {
+        let mut file = std::fs::File::create(path).map_err(io)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(io)?;
+    }
     // Left by a start that ended before the identity was finished.
     match std::fs::remove_file(&key_der) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(io(error)),
@@ -323,9 +334,24 @@ pub async fn listen(
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    let mut file = rtk_crypto::private_fs::create(path).map_err(io)?;
+    let directory = path.parent().ok_or(Outcome::Malformed)?;
+    let mut file = tempfile::Builder::new()
+        .make_in(directory, |path| rtk_crypto::private_fs::create(path))
+        .map_err(io)?;
     file.write_all(bytes).map_err(io)?;
-    file.sync_all().map_err(io)
+    file.as_file().sync_all().map_err(io)?;
+    if path.extension().is_some_and(|extension| extension == "pem") {
+        rtk_env::failpoint!("local_broker.before_tls_publish")?;
+    }
+    file.persist_noclobber(path)
+        .map_err(|error| io(error.error))?;
+    rtk_crypto::private_fs::sync_directory(directory).map_err(io)?;
+    note!(
+        Debug,
+        Step::Storage,
+        "published a complete private broker file"
+    );
+    Ok(())
 }
 
 /// Dial only this locally provisioned broker, pinned to its key and the one that follows it, and an
@@ -621,13 +647,8 @@ pub(crate) fn project_rights(
                     &rtk_policy::Right::new(*name)?,
                 )?;
             }
-            if may
-                && (matches!(
-                    name,
-                    rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
-                ) || level != rtk_types::WakeLevel::None)
-                && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
-            {
+            // Whatever rests on a role or grant ends with it at the sequencer too.
+            if may && let Some(end) = record.policy.runs_out(*principal, names, ctx.now) {
                 expires
                     .entry(*principal)
                     .or_insert_with(BTreeMap::new)

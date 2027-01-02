@@ -618,7 +618,16 @@ pub(crate) fn listed<'a, P, J>(
     proof: Option<&'a Signed<fresh::HomeCheck>>,
     now: Timestamp,
 ) -> Option<&'a rtk_proto::endpoint_feeds::DirectoryDevice> {
-    let proof = proof?;
+    from_home(shared, proof?, now)?.listed(now)
+}
+
+/// What the home of somebody here said of their device, whenever that was: a home that signed it
+/// is the one this server was appointed after, or a partner's for its own people.
+fn from_home<'a, P, J>(
+    shared: &crate::context::Shared<P, J>,
+    proof: &'a Signed<fresh::HomeCheck>,
+    now: Timestamp,
+) -> Option<&'a fresh::HomeCheck> {
     if let Some(federation) = &shared.federation
         && let Some(entry) = &proof.statement.directory
         && federation.homes(entry.org).any(|peer| {
@@ -628,7 +637,7 @@ pub(crate) fn listed<'a, P, J>(
         })
     {
         // A partner's home, for one of its own people.
-        return proof.statement.listed(now);
+        return Some(&proof.statement);
     }
     // By the last key that this server's stores show for it, or that it followed the home to since.
     let stored = shared
@@ -651,7 +660,49 @@ pub(crate) fn listed<'a, P, J>(
             .ok()?;
         origin = known(origin);
     }
-    proof.verify(&origin).ok()?.listed(now)
+    proof.verify(&origin).ok()
+}
+
+/// At an appointed server: take what the home of `certificate`'s device says of its principal's
+/// probation (§13.3). However old it is, it counts: a probation begins with the enrollment and only
+/// ever ends. What doesn't check out is left aside, and the strict limits stay.
+pub(crate) fn hear_probation<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    proof: &Signed<fresh::HomeCheck>,
+    certificate: &rtk_proto::DeviceCertificate,
+    org: rtk_types::OrgId,
+    now: Timestamp,
+) {
+    let heard = from_home(shared, proof, now).and_then(|said| {
+        let listed = said.directory.as_ref()?;
+        let theirs = listed.org == org
+            && listed.certificate.principal == certificate.principal
+            && listed.certificate.device == certificate.device
+            && said.device == certificate.device;
+        said.probationary
+            .filter(|_| theirs)
+            .map(|word| (said.at, word))
+    });
+    let Some((at, probationary)) = heard else {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Session,
+            "a device showed no word of its home about its probation that counts here",
+            principal = certificate.principal,
+            device = certificate.device
+        );
+        return;
+    };
+    let mut words = shared
+        .home_words
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    let held = words
+        .entry((org, certificate.principal))
+        .or_insert((at, probationary));
+    if held.0 < at {
+        *held = (at, probationary);
+    }
 }
 
 /// PRD §§10.2–10.3, 18.4. The archive actor cannot settle work.

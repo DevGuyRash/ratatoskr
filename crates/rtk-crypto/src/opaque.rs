@@ -15,7 +15,7 @@
 //! client's export key (for example, to unwrap a retrieved backup) and both sides' session keys
 //! are 64-byte zeroizing secrets.
 
-use chacha20poly1305::aead::generic_array::{ArrayLength, GenericArray};
+use generic_array::{ArrayLength, GenericArray};
 use opaque_ke::errors::InternalError;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,

@@ -694,7 +694,7 @@ fn settle(manager: &ServiceManager) -> Result<Settled> {
     }
     // One that is just starting may serve until it is stopped.
     stop(manager, &services)?;
-    let stay = served(&services, &current.attempt);
+    let stay = served(&services, &current.attempt)?;
     if current.progress == Progress::Complete && stay.len() == services.len() {
         give_up_undo()?;
         start(manager, &services)?;
@@ -790,6 +790,23 @@ fn go_back(
     for path in old.files.keys().filter(|path| whole || own.contains(*path)) {
         if let Some(bytes) = optional(acl::read_administered(&saved_file(path), MAX_EXECUTABLE))? {
             replace(path, &bytes, PUBLIC)?;
+        } else if let Some(bytes) = optional(acl::read_administered(path, MAX_EXECUTABLE))? {
+            let actual = hex(rtk_crypto::sha256(&bytes));
+            if old.files.get(path) != Some(&actual) {
+                if failed.files.get(path) != Some(&actual) {
+                    return Err(Error::denied(
+                        "an installation file changed during rollback",
+                    ));
+                }
+                remove(path)?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Process,
+                    "removed a replacement for a previously missing installation file",
+                    from = true,
+                    to = false
+                );
+            }
         }
     }
     let units = |receipt: &Receipt, service: &Service| {
@@ -809,7 +826,7 @@ fn go_back(
         for unit in &had {
             register(manager, unit)?;
             let saved = saved_state(&unit.name);
-            if saved.exists() {
+            if saved.try_exists()? {
                 mirror(&saved, &service_directory(&unit.name))?;
             }
         }
@@ -1271,10 +1288,17 @@ impl SystemInstaller {
         if upgrade.is_none() {
             // Once a service of a first installation served, there is something to keep: it stays
             // installed, and the next run is an upgrade that saves it.
-            if receipt.progress != Progress::Complete
-                || served(&services, &receipt.attempt).is_empty()
-            {
+            if receipt.progress == Progress::Complete {
+                if !served(&services, &receipt.attempt)?.is_empty() {
+                    return Err(error);
+                }
+                stop(&manager, &services)?;
+            } else {
                 let _ = stop(&manager, &services);
+            }
+            if receipt.progress != Progress::Complete
+                || served(&services, &receipt.attempt)?.is_empty()
+            {
                 receipt.progress = Progress::Installing;
                 write_receipt(&receipt)?;
             }

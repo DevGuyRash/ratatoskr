@@ -1894,12 +1894,14 @@ async fn read_feeds<T: FrameTransport>(
 }
 
 /// The proof-of-possession handshake (§4.9), with the endpoint's installed identity and key,
-/// or with the ones a journaled device-key rotation takes into use (`rotated`, §4.5).
+/// or with the ones a journaled device-key rotation takes into use (`rotated`, §4.5). `appointed` is
+/// for a server that serves one conversation and isn't this endpoint's home.
 async fn handshake<T: FrameTransport>(
     endpoint: &Endpoint,
     mut transport: T,
     exporter: Option<[u8; 32]>,
     rotated: bool,
+    appointed: bool,
     broker_key: rtk_crypto::VerifyingKey,
     proof: BrokerProof<'_>,
 ) -> Result<std::result::Result<Session<T>, SessionEnd>> {
@@ -2008,6 +2010,15 @@ async fn handshake<T: FrameTransport>(
         .pool
         .submit(move || Signed::sign(proof, keys.signing()))?
         .await??;
+    let home = if appointed {
+        endpoint
+            .run(|ctx| crate::secret_gate::last_directory(ctx))
+            .await?
+            .map(|home| rtk_codec::to_vec(&home))
+            .transpose()?
+    } else {
+        None
+    };
     let proof_at = rtk_env::log::Span::begin(rtk_env::log::Step::Proof, None);
     crate::https::prove(
         endpoint,
@@ -2022,6 +2033,7 @@ async fn handshake<T: FrameTransport>(
                 certificate: identity.certificate,
                 credential: identity.credential,
                 authority: Some(rtk_codec::to_vec(&identity.authority)?),
+                home,
             },
         )?,
     )
@@ -2036,7 +2048,11 @@ async fn handshake<T: FrameTransport>(
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
     proof_at.finish(None);
-    endpoint.note_probation(ready.probationary).await?;
+    // Only the home knows whom the organization put on probation (§13.3). An appointed server says
+    // what it holds this endpoint to.
+    if !appointed {
+        endpoint.note_probation(ready.probationary).await?;
+    }
     Ok(Ok(Session {
         transport,
         key: Arc::new(key),
@@ -2377,7 +2393,16 @@ async fn run_session<T: FrameTransport>(
                 spaces,
                 route,
                 broker,
-                handshake(endpoint, transport, exporter, rotated, broker, proof).await?,
+                handshake(
+                    endpoint,
+                    transport,
+                    exporter,
+                    rotated,
+                    space.is_some(),
+                    broker,
+                    proof,
+                )
+                .await?,
             ))
         })
         .await?;

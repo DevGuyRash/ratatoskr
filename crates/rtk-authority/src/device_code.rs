@@ -177,7 +177,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         selection.verify(&public)?;
         let now = self.clock.now();
         if selection.statement.expiry <= now
-            || selection.statement.expiry.saturating_since(now) > DEVICE_CODE_LIFETIME
+            || selection
+                .statement
+                .expiry
+                .is_ahead_of(now.saturating_add(DEVICE_CODE_LIFETIME))
         {
             return Err(missing());
         }
@@ -295,13 +298,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.proposal != proposal.id
             || c.class != proposal.class
             || c.decision != CeremonyDecision::Confirm
-            || c.confirmed_at < proposal.created_at
+            || proposal.created_at.is_ahead_of(c.confirmed_at)
             || c.confirmed_at.is_ahead_of(self.clock.now())
             || c.confirmed_at >= proposal.expiry
             || c.rendered != rtk_proto::rendered_digest(proposal, &decision.render()?)?
             || decision.certificate != certificate.statement
             || certificate.statement.admitted_by != Admitter::Device(c.device)
         {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "device code confirmation does not match a live proposal",
+                device = c.device
+            );
             return Err(ceremony_error());
         }
         let person: crate::PrincipalRecord = self

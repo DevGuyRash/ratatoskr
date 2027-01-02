@@ -74,7 +74,7 @@ pub struct Egress<'a> {
     pub burn_by: Option<Timestamp>,
 }
 /// The `age` recipient a sink published, which its events are encrypted to.
-pub fn recipient(text: &str) -> Result<age::x25519::Recipient> {
+pub fn recipient(text: &str) -> Result<rtk_crypto::ClassicAgeRecipient> {
     text.parse().map_err(|_| Error::malformed("age recipient"))
 }
 /// The media type of an egress payload a custodian is asked to sign whole (§7.11 "The object"):
@@ -142,14 +142,14 @@ impl FrozenEvent {
     /// Call through ComputePool in an async host: age internally draws encryption randomness.
     pub fn egress(
         input: Egress<'_>,
-        age_recipient: Option<&age::x25519::Recipient>,
+        age_recipient: Option<&rtk_crypto::ClassicAgeRecipient>,
     ) -> Result<Self> {
         Self::egress_with_defaults(input, age_recipient, &Default::default())
     }
     /// PRD §25 C1: oversize events are skipped and reported, never truncated.
     pub fn egress_with_defaults(
         input: Egress<'_>,
-        age_recipient: Option<&age::x25519::Recipient>,
+        age_recipient: Option<&rtk_crypto::ClassicAgeRecipient>,
         settings: &rtk_types::OperationalDefaults,
     ) -> Result<Self> {
         settings

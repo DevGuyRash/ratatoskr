@@ -374,6 +374,7 @@ async fn launch_with(
         ))
     })?;
     let held = hold(directory).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let personal = if config.state.successor.is_some() {
         succession_progress(config)?
@@ -561,6 +562,40 @@ impl BrokerConfig {
                 ));
             }
         }
+        // An unavailable journal still follows the existing recovery policy.
+        // A known newer journal must stop startup before any primary is upgraded.
+        if let JournalTargets::Separate {
+            authority,
+            evidence,
+        } = self.journal.targets()?
+        {
+            for target in [authority, evidence] {
+                let check = match target {
+                    JournalTarget::Sqlite { path } => {
+                        SqliteJournalStore::check_layout(&self.state_path(path))
+                    }
+                    #[cfg(feature = "postgres")]
+                    JournalTarget::Postgres {
+                        conninfo,
+                        ca,
+                        client,
+                    } => {
+                        let Ok(pool) =
+                            crate::pg::open(&self.state.dir, conninfo, ca, client.as_ref(), 1)
+                                .await
+                        else {
+                            continue;
+                        };
+                        rtk_store_pg::PostgresJournalStore::check_layout(&pool).await
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    JournalTarget::Postgres { .. } => continue,
+                };
+                if let Err(error @ rtk_store::StoreError::Newer(_)) = check {
+                    return Err(error.into());
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -718,6 +753,7 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     let _held = hold(&config.state.dir).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
     if copied.is_some() {
@@ -834,6 +870,7 @@ async fn lost_journal(
             ..
         } => {
             let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 1).await?;
+            rtk_store_pg::PostgresJournalStore::check_layout(&pool).await?;
             read_journal(
                 &rtk_store_pg::PostgresJournalStore::of_lost_server(pool),
                 report,

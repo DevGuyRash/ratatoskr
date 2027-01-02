@@ -156,6 +156,8 @@ pub struct FollowedRegister {
     pub register: String,
     /// The write that set the value.
     pub seq: Seq,
+    /// A conditional write in this chain compared against a header alone.
+    pub unseen_base: bool,
     /// The value as its writer encoded it.
     pub value: Vec<u8>,
 }
@@ -1238,6 +1240,7 @@ impl Endpoint {
                             thread,
                             register,
                             seq: current.seq,
+                            unseen_base: current.unseen_base,
                             value: current.value,
                         });
                     }

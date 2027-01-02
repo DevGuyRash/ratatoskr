@@ -158,7 +158,9 @@ async fn approve(
         || proposal.principal != runtime.principal()
         || proposal.class != CeremonyClass::ApproveOnRedeem
         || proposal.expiry <= now
-        || proposal.expiry.saturating_since(now) > rtk_authority::DEVICE_CODE_LIFETIME
+        || proposal
+            .expiry
+            .is_ahead_of(now.saturating_add(rtk_authority::DEVICE_CODE_LIFETIME))
         || decision.plan != selection.plan
         || decision.certificate.device != selection.device
         || decision.certificate.principal != selection.plan.principal

@@ -71,7 +71,7 @@ where
         enrollment_org: None,
         receiver: (verb == LinkVerb::Post).then(|| DropReceiver {
             principal: id.principal,
-            age_recipient: age::x25519::Identity::generate().to_public().to_string(),
+            age_recipient: rtk_crypto::classic_age_identity().to_public().to_string(),
             secret: false,
         }),
         reader: rtk_types::ReachClass::R1,

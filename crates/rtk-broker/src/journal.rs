@@ -3648,10 +3648,12 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         || previous.is_some()
         || tx.get(evidence_gap_id(record.request_id)).await?.is_some()
         || tx
-            .get(state_key(
-                "reconciliation-ended",
-                record.effect_id.as_bytes(),
-            ))
+            .get(state_key(ENDED, record.effect_id.as_bytes()))
+            .await?
+            .is_some()
+        // A broker whose requests had one effect each kept it under the request.
+        || tx
+            .get(state_key(ENDED, record.request_id.as_bytes()))
             .await?
             .is_some()
     {
@@ -3666,6 +3668,9 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     }
     Ok(())
 }
+
+/// The effects whose last reconciliation leaves nothing more to decide.
+const ENDED: &str = "reconciliation-ended";
 
 fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::DedupKey {
     if record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16]) {
@@ -3779,11 +3784,8 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 if record.resolution != rtk_proto::Resolution::ConfirmedNotDone
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
-                    tx.put(
-                        state_key("reconciliation-ended", record.effect_id.as_bytes()),
-                        Vec::new(),
-                    )
-                    .await?;
+                    tx.put(state_key(ENDED, record.effect_id.as_bytes()), Vec::new())
+                        .await?;
                 }
                 tx.put(
                     reconciliation_key(record),

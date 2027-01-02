@@ -215,13 +215,12 @@ impl Custodian {
             let mut connection = connection;
             let _ = tokio::io::copy_bidirectional(&mut bridge_io, &mut connection).await;
         });
-        let config = Arc::new(russh::client::Config {
-            window_size: 524288,
-            maximum_packet_size: 32768,
-            channel_buffer_size: 16,
-            inactivity_timeout: Some(std::time::Duration::from_secs(10)),
-            ..Default::default()
-        });
+        let mut config = russh::client::Config::default();
+        config.window_size = 524288;
+        config.maximum_packet_size = 32768;
+        config.channel_buffer_size = 16;
+        config.inactivity_timeout = Some(std::time::Duration::from_secs(10));
+        let config = Arc::new(config);
         let connected =
             russh::client::connect_stream(config, client_io, Peer { pin: *identity_pin }).await;
         let mut session = match connected {

@@ -542,7 +542,7 @@ pub(crate) mod implementation {
         /// The request changes who may do what: a person has to confirm it, and only then is
         /// `confirmed` set.
         change: Option<Box<rtk_custodian::protocol::AuthorityChange>>,
-        confirmed: Mutex<Option<[u8; 32]>>,
+        confirmed: Mutex<Option<Box<rtk_custodian::change::ChangeApproval>>>,
         target: String,
         client: &'a rtk_sdk::BrokerClient,
         /// The proxy's pending request has its one decision: a permit or a refusal.
@@ -675,10 +675,11 @@ pub(crate) mod implementation {
                 .await
             {
                 Ok(mut call) => {
-                    call.facts.confirmed = *self
+                    call.facts.confirmed = self
                         .confirmed
                         .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     call
                 }
                 Err(error) => return (self.not_sent(error).await, None, false),
@@ -1149,7 +1150,7 @@ pub(crate) mod implementation {
             request: id,
             expires: deadline,
         };
-        loop {
+        let (person, mut yes) = loop {
             if let Some(live) = &binding.behalf {
                 live.require_active()?;
             }
@@ -1169,15 +1170,51 @@ pub(crate) mod implementation {
                         "this request changes who may do what, and a person has to confirm it",
                     )
                 })? {
-                rtk_sdk::SecretApproval::Approved(_) => break,
-                rtk_sdk::SecretApproval::Asked => tokio::time::sleep(Duration::from_secs(1)).await,
+                Some(yes) => break yes,
+                None => tokio::time::sleep(Duration::from_secs(1)).await,
             }
+        };
+        // The custodian checks the yes itself. Where it has a log to ask, it asks whose device gave
+        // it; without the evidence the run ends here, and the yes stays for the next one.
+        let given = &yes.confirmation.statement;
+        if binding.peer.checks_named_keys().is_ok()
+            && (binding.peer.stands_apart()
+                || given.channel != rtk_proto::CeremonyChannel::SeparateDevice)
+        {
+            let runtime = binding.context.endpoint()?;
+            let evidence =
+                crate::ops::secret::recipients::evidence(&runtime, person, given.device).await?;
+            yes.evidence.push(evidence);
         }
         *system
             .confirmed
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(change.digest().map_err(domain)?);
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(yes));
         Ok(())
+    }
+
+    /// Claim the request `id`, unless an earlier run that ended before its call claimed it and the
+    /// claim stands.
+    async fn claim_kept(
+        binding: &Binding,
+        runner: &EffectRunner,
+        client: &rtk_sdk::BrokerClient,
+        id: RequestId,
+    ) -> rtk_sdk::Result<()> {
+        let (space, endpoint) = (binding.record.space, &binding.endpoint);
+        let held = endpoint
+            .request_snapshot(space, id)
+            .await?
+            .ok_or(Outcome::NotAdmitted)?;
+        if held.claim.is_some_and(|claim| claim.0 == endpoint.device())
+            && held
+                .claim_expires_at
+                .is_some_and(|until| until > endpoint.now())
+        {
+            return Ok(());
+        }
+        let generation = held.last_generation.next().ok_or(Outcome::Fenced)?;
+        runner.claim(client, space, id, generation).await
     }
 
     async fn perform_request(
@@ -1227,6 +1264,7 @@ pub(crate) mod implementation {
             ask(binding, id, delegate, content, intent, client).await?
         };
         let asks = kept
+            || system.change.is_some()
             || rtk_sdk::secret_driver::bound::asks_approval(
                 &binding.endpoint,
                 binding.record.space,
@@ -1274,21 +1312,20 @@ pub(crate) mod implementation {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(budget);
         }
-        if asks {
-            rtk_sdk::secret_driver::bound::forget_asked(&binding.endpoint, purpose, id)
-                .await
-                .map_err(domain)?;
-        }
         let runner = EffectRunner::new(binding.endpoint.clone());
-        let claimed = runner
-            .claim(client, binding.record.space, id, rtk_types::Generation(1))
-            .await;
-        let ran = match claimed {
-            Ok(_) => Box::pin(runner.run(client, binding.record.space, id, system))
+        let ran = match claim_kept(binding, &runner, client, id).await {
+            Ok(()) => Box::pin(runner.run(client, binding.record.space, id, system))
                 .await
                 .map_err(|error| Error::refused(error.outcome(), "secret effect runner")),
             Err(error) => Err(Error::refused(error.outcome(), "secret effect claim")),
         };
+        // While nothing of it can have happened, the same run may take it up again with the answer it
+        // has. The journal says so of a run that a crash ended too.
+        if asks && rtk_sdk::secret_driver::bound::begun(&runner, binding.record.space, id).await {
+            rtk_sdk::secret_driver::bound::forget_asked(&binding.endpoint, purpose, id)
+                .await
+                .map_err(domain)?;
+        }
         // A reservation the call never reached is released; a settled one stays as it is.
         let provider = system
             .provider

@@ -146,12 +146,6 @@ impl From<rusqlite::Error> for KtError {
     }
 }
 
-impl From<signed_note::NoteError> for KtError {
-    fn from(_: signed_note::NoteError) -> Self {
-        Self::Malformed("signed note")
-    }
-}
-
 impl From<vrf_rfc9381::error::VrfError> for KtError {
     fn from(_: vrf_rfc9381::error::VrfError) -> Self {
         Self::Malformed("VRF proof")

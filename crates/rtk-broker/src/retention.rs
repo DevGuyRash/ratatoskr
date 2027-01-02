@@ -465,10 +465,30 @@ where
         now: Timestamp,
         delete_at: Timestamp,
     ) -> BrokerResult<()> {
+        let key = crate::delivery_outcome::key(target.seq);
+        // A handoff can revisit this position for every reader. Only skip a
+        // completed observation. On a miss, recheck under the writer fence.
+        if let Some(bytes) = self
+            .shared
+            .journals
+            .primary
+            .read_register(self.space, key)
+            .await?
+        {
+            let history: crate::delivery_outcome::DeliveryHistory = decode(&bytes)?;
+            if history.target == target && (history.burned || history.claim.is_some()) {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Delivery,
+                    "retention observation already recorded",
+                    seq = target.seq
+                );
+                return Ok(());
+            }
+        }
         let mut tx = self.begin(lease).await?;
         self.sync(&mut tx).await?;
         self.require_scan_version(version)?;
-        let key = crate::delivery_outcome::key(target.seq);
         let mut history = tx
             .get(StateTable::Registers, key)
             .await?

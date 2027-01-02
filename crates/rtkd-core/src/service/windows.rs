@@ -350,14 +350,10 @@ fn served_mark(service: Service) -> PathBuf {
 }
 
 /// Those of `services` that began to act for someone under `attempt`.
-pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> BTreeSet<Service> {
-    let serves = |service: &Service| {
-        let mut mark = String::new();
-        File::open(served_mark(*service))
-            .and_then(|file| file.take(64).read_to_string(&mut mark))
-            .is_ok_and(|_| mark == attempt)
-    };
-    services.iter().copied().filter(serves).collect()
+pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> Result<BTreeSet<Service>> {
+    super::read_served(services, attempt, |service| {
+        File::open(served_mark(service))
+    })
 }
 
 /// What identifies an unchanged file without reading it again: only an administrator could change

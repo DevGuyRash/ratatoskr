@@ -152,16 +152,21 @@ impl Pause {
 /// The diagnostic of a request that failed before its first byte was written: nothing reached
 /// the destination, so a retry under the same key cannot duplicate anything.
 pub(crate) const NOT_SENT: &str = "request not sent";
+/// The reason of a read that was sent and not answered. It changed nothing at the destination.
+pub(crate) const READ_UNANSWERED: &str = "the read was not answered; make it again";
 
 /// The diagnostic of a reply that is not released because it is [`coded`].
 pub(crate) const CODED: &str = "the destination answered compressed, which cannot be scrubbed";
 
 /// How a failed call ended, in the effect machine's terms (`rtk_delivery::ExternalResult`):
-/// before any byte was sent, possibly with an effect at the destination, or without one.
+/// before any byte was sent, possibly with an effect at the destination, or without one. A read
+/// without an answer can be made again like a call that never left.
 pub(crate) fn external_result(error: &Error) -> rtk_delivery::ExternalResult {
     match error.outcome {
         Outcome::OutcomeUnknown { .. } => rtk_delivery::ExternalResult::Ambiguous,
-        _ if error.reason == NOT_SENT => rtk_delivery::ExternalResult::PreCallFailure,
+        _ if [NOT_SENT, READ_UNANSWERED].contains(&error.reason) => {
+            rtk_delivery::ExternalResult::PreCallFailure
+        }
         _ => rtk_delivery::ExternalResult::FailedDefinite,
     }
 }

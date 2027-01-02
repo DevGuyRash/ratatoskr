@@ -384,6 +384,9 @@ impl FileKeyStore {
         let params: ParamsFile = decode(&read_small(&params_path(path))?)?;
         params.argon2id.check()?;
         let file: KeyFile = decode(&read_small(path)?)?;
+        if file.format > FORMAT {
+            return Err(KeyStoreError::Newer);
+        }
         if file.format != FORMAT {
             return Err(KeyStoreError::UnsupportedFormat(file.format));
         }
@@ -550,7 +553,13 @@ fn associated_data(
 }
 
 fn decode<'de, T: Deserialize<'de> + Serialize>(bytes: &'de [u8]) -> Result<T, KeyStoreError> {
-    rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|_| KeyStoreError::Malformed)
+    rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|error| {
+        if error.is_from_newer() {
+            KeyStoreError::Newer
+        } else {
+            KeyStoreError::Malformed
+        }
+    })
 }
 
 /// The wrapped contents, in RCE as `Vec<(String, StoredKey)>` with

@@ -266,13 +266,7 @@ impl Custodian {
                 .named
                 .iter()
                 .find(|evidence| evidence.named.statement.device == confirmed.device);
-            let admitted = self
-                .inner
-                .import_device
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .filter(|pin| pin.principal == caller);
+            let admitted = self.admitted_device(caller);
             self.deciding_device(
                 caller,
                 confirmed.device,

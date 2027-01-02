@@ -2467,8 +2467,9 @@ pub async fn key_step_locally(
 ) -> Result<Value> {
     shell_post(socket, uid, token, "/v1/security-key", step).await
 }
-/// Confirm a pending §4.2 device code from the person's session. The
-/// daemon sees only the code digest. The PIN stays with the authenticator.
+/// Confirm a pending §4.2 device code from the person's session.
+/// The digest itself selects the pending code. Treat it as private just like
+/// the short code. The PIN stays with the authenticator.
 pub async fn approve_by_key(
     socket: &FsPath,
     uid: u32,

@@ -548,6 +548,9 @@ impl SpacePolicy {
                 ends.iter().all(|(right, end)| {
                     current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
                         || !holds(&assigned.rights_of(*principal), right.as_str())
+                        // Lending an assigned right that is withheld takes nothing away. Whether
+                        // the editor may give it is checked below.
+                        || !holds(&current.rights_at(*principal, at), right.as_str())
                         // An editor may already withdraw an assigned wake. Adding
                         // an end only shortens it. Extensions are checked above,
                         // and restoring a withheld right is an addition below.

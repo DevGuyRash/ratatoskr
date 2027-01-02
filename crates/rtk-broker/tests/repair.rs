@@ -548,7 +548,7 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
 
 async fn pending_e1_blocks_stale_writes(env: Env) {
     use rtk_broker::budget::{BudgetSlice, Settlement};
-    use rtk_broker::wire::{ApprovedBudgetSettle, BudgetSettle, BudgetSettled};
+    use rtk_broker::wire::{BudgetSettle, BudgetSettled, SettlementApprovals};
     let broker = env.start(Start::default()).await;
     let id = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
@@ -578,19 +578,19 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
     };
     let first = reserve(6);
     open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
-    let operation = ApprovedBudgetSettle {
-        approvals_through: None,
-        operation: BudgetSettle {
-            space,
-            ledger: "compute".into(),
-            request: first.header.statement.request_id,
-            settlement: Settlement::Usage { actual: 1 },
-            idempotency_key: rtk_proto::IdempotencyKey(random16()),
-        },
-        approvals: [rtk_proto::ApprovalDigest(rtk_crypto::sha256(
-            b"pending E1 approval",
-        ))]
-        .into(),
+    let operation = BudgetSettle {
+        space,
+        ledger: "compute".into(),
+        request: first.header.statement.request_id,
+        settlement: Settlement::Usage { actual: 1 },
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        approvals: Some(SettlementApprovals {
+            approvals_through: None,
+            digests: [rtk_proto::ApprovalDigest(rtk_crypto::sha256(
+                b"pending E1 approval",
+            ))]
+            .into(),
+        }),
     };
     failpoints::set("journal.after_domain_write", Action::Error);
     assert_eq!(
@@ -610,6 +610,7 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
     assert_eq!((retry.reserved, retry.settled, retry.disputed), (0, 1, 0));
     failpoints::set("journal.before_append", Action::Error);
     let ordinary = BudgetSettle {
+        approvals: None,
         space,
         ledger: "compute".into(),
         request: next.header.statement.request_id,
