@@ -156,6 +156,21 @@ async fn only_agents_that_the_launcher_starts_count_as_confined() {
     );
     let drop_box = agent("D", &format!("file_drop = {:?}\n", file("drop")));
 
+    // A person without an agent has no missing command. A primary
+    // adapter configured on that same installation still counts.
+    let person = world
+        .member(9402, PrincipalKind::Human, KeyCustody::PrincipalHeld)
+        .await;
+    let own = rtk_testkit::private_tempdir().unwrap();
+    let fresh = (person, rtk_testkit::private_tempdir().unwrap());
+    let party = started(&world, fresh, &role, own.path(), "").await;
+    let said = reason(&party).await;
+    assert!(!said.contains("the agent of this installation"), "{said}");
+    let party = started(&world, party.stop().await, &role, own.path(), &terminal).await;
+    let said = reason(&party).await;
+    assert!(said.contains("`terminal`"), "{said}");
+    party.stop().await;
+
     let member = world
         .member(9401, PrincipalKind::Agent, KeyCustody::PrincipalHeld)
         .await;
