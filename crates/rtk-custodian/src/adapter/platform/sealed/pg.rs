@@ -9,6 +9,21 @@ use rtk_types::Outcome;
 /// One row to write, or to delete where it has no value.
 pub(super) type Row = (&'static str, String, Option<Vec<u8>>);
 
+/// Keep the same head locked through every device mutation.
+async fn guard(session: &Session, fencing: i64) -> Result<()> {
+        let held = session.client()?
+            .query_opt(
+                "SELECT fencing FROM custodian_head WHERE id = 1 FOR SHARE",
+                &[],
+            )
+            .await
+            .map_err(pg("read custodian head"))?;
+        if held.is_none_or(|row| row.get::<_, i64>(0) != fencing) {
+            return Err(Error::new(Outcome::Fenced, "anchored head superseded"));
+        }
+    Ok(())
+}
+
 /// See `DeviceStore::bind`.
 pub(super) async fn bind(
     pool: &Pool,
@@ -16,10 +31,12 @@ pub(super) async fn bind(
     device: &str,
     generation: u64,
     end: bool,
+    fencing: u64,
 ) -> Result<bool> {
     let generation = signed(generation)?;
     bounded(async {
         let session = Session::begin(pool, "READ COMMITTED").await?;
+        guard(&session, signed(fencing)?).await?;
         let client = session.client()?;
         client
             .execute(
@@ -61,9 +78,10 @@ pub(super) async fn owner(pool: &Pool, handle: &str, through: u64) -> Result<Opt
     .await
 }
 
-pub(super) async fn erase(pool: &Pool, device: &str) -> Result<()> {
+pub(super) async fn erase(pool: &Pool, device: &str, fencing: u64) -> Result<()> {
     bounded(async {
         let session = Session::begin(pool, "READ COMMITTED").await?;
+        guard(&session, signed(fencing)?).await?;
         session
             .client()?
             .execute(
@@ -103,16 +121,7 @@ pub(super) async fn write(pool: &Pool, device: &str, fencing: u64, rows: &[Row])
     bounded(async {
         let session = Session::begin(pool, "READ COMMITTED").await?;
         let client = session.client()?;
-        let held = client
-            .query_opt(
-                "SELECT fencing FROM custodian_head WHERE id = 1 FOR SHARE",
-                &[],
-            )
-            .await
-            .map_err(pg("read custodian head"))?;
-        if held.is_none_or(|row| row.get::<_, i64>(0) != fencing) {
-            return Err(Error::new(Outcome::Fenced, "anchored head superseded"));
-        }
+        guard(&session, fencing).await?;
         // The lock keeps the attachment from ending before these rows are there to be erased.
         let ended = client
             .query_opt(
