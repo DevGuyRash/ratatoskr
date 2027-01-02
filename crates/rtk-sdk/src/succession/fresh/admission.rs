@@ -592,12 +592,15 @@ fn activate(
     let mut pending = rtk_broker::succession::Devices::new();
     let previous = space::shown_roster(ctx, source)?;
     for cert in &previous {
-        if cert.device != device
+        if cert.principal != plan.organizer
             && saved.agreements.iter().any(|a| {
                 a.statement.principal == cert.principal && a.statement.device == cert.device
             })
         {
-            pending.insert(cert.device, (cert.principal, cert.device_key));
+            pending.insert(
+                super::person_device(cert),
+                (cert.principal, cert.device_key),
+            );
         }
     }
     if pending.len() + 1 != plan.members.len() {
@@ -670,7 +673,9 @@ fn activate(
             let group = space::load(ctx.tx, dest)?;
             let members = space::shown_roster(ctx, dest)?;
             if binding(&group.policy, &group.group, group.main_thread)? != expected
-                || !members.iter().any(|c| c.device == ctx.inner.device)
+                || !members
+                    .iter()
+                    .any(|c| c.device_key == ctx.inner.keys().verifying_key())
                 || members.iter().any(|cert| {
                     !previous.contains(cert)
                         || !saved.agreements.iter().any(|a| {
@@ -681,7 +686,7 @@ fn activate(
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            consume(ctx.tx, dest, members.iter().map(|m| m.device))?;
+            consume(ctx.tx, dest, &members)?;
             // A Welcome cannot drop a stop that was agreed at the cut.
             let now = crate::andon::held(ctx.tx, dest)?;
             if held.iter().any(|(scope, stop)| {
@@ -764,7 +769,7 @@ pub(crate) fn agreed_add(
         && match cert {
             Some(c) => {
                 c.principal == person
-                    && list.pending.get(&c.device) == Some(&(person, c.device_key))
+                    && list.pending.get(&super::person_device(c)) == Some(&(person, c.device_key))
             }
             None => list.pending.values().any(|(p, _)| *p == person),
         })
@@ -774,11 +779,11 @@ pub(crate) fn agreed_add(
 pub(crate) fn consume(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
-    devices: impl Iterator<Item = DeviceId>,
+    admitted: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
     if let Some(mut list) = tx.get::<Admissions>(PENDING, space.as_bytes())? {
-        for device in devices {
-            list.pending.remove(&device);
+        for cert in admitted {
+            list.pending.remove(&super::person_device(cert));
         }
         tx.put(PENDING, space.as_bytes(), &list)?;
     }

@@ -255,17 +255,10 @@ where
                     return Err(denied());
                 }
                 plan.verify_agreements(&roster, &accepted.assembly.agreements, accepted.at)?;
-                let mut devices = Devices::new();
-                for agreement in accepted.assembly.agreements {
-                    let id = agreement.statement.device;
-                    devices.insert(id, *roster.get(&id).ok_or_else(denied)?);
-                }
-                let (organizer, signer) =
-                    devices.get(&opening.statement.device).ok_or_else(denied)?;
+                let devices = plan.participants(&roster, &accepted.assembly.agreements)?;
+                let signer =
+                    bound(&devices, plan.organizer, opening.statement.device).ok_or_else(denied)?;
                 opening.verify(signer)?;
-                if *organizer != plan.organizer {
-                    return Err(denied());
-                }
                 let decision = Appointment {
                     statement: plan.statement.clone(),
                     votes: accepted
@@ -305,10 +298,8 @@ where
                 .await?
                 .ok_or_else(fenced)?,
         )?;
-        let mut first = members
-            .members
-            .remove(&opening.statement.device)
-            .ok_or_else(denied)?;
+        let place = members.slot(plan.organizer, opening.statement.device);
+        let mut first = members.members.remove(&place).ok_or_else(denied)?;
         first.joined_at = Seq(0);
         first.consent = None;
         first.journal_admission = None;
@@ -563,8 +554,8 @@ pub(crate) async fn admit<T: SequencedTxn>(
         || device != waiting.issuer
         || commit.consents.len() != 1
         || commit.permissions.len() != 1
-        || waiting.remaining.get(&candidate.device).copied()
-            != Some((candidate.principal, candidate.device_key))
+        || bound(&waiting.remaining, candidate.principal, candidate.device)
+            != Some(&candidate.device_key)
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
@@ -600,8 +591,15 @@ pub(crate) async fn membership(
         history.devices.remove(device);
     }
     for (&slot, entry) in &change.members {
-        if let Some(waiting) = &mut waiting {
-            waiting.remaining.remove(&slot);
+        let number = entry.certificate.statement.device;
+        for held in waiting
+            .iter_mut()
+            .map(|waiting| &mut waiting.remaining)
+            .chain([&mut history.devices])
+        {
+            if let Some(place) = place(held, entry.principal, number) {
+                held.remove(&place);
+            }
         }
         history.devices.insert(slot, (entry.principal, entry.key()));
     }

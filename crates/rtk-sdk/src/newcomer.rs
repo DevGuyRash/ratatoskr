@@ -518,11 +518,7 @@ pub(crate) fn epoch_started(
         &group.members,
     )?;
     crate::org_handles::members_changed(ctx, space, at, adds, removes, &group.members)?;
-    crate::succession::consume(
-        ctx.tx,
-        space,
-        adds.iter().copied().chain(removes.iter().map(|r| r.device)),
-    )?;
+    crate::succession::consume(ctx.tx, space, &group.members)?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {

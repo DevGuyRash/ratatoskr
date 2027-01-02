@@ -947,7 +947,7 @@ fn verify_agreements(
 ) -> Result<()> {
     let devices = space::shown_roster(ctx, plan.statement.space)?
         .into_iter()
-        .map(|cert| (cert.device, (cert.principal, cert.device_key)))
+        .map(|cert| (person_device(&cert), (cert.principal, cert.device_key)))
         .collect();
     plan.verify_agreements(&devices, agreements, ctx.now)
         .map_err(refused)?;
@@ -975,6 +975,12 @@ fn verify_agreements(
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
+}
+
+/// Two people can share a device number. This names one device of one person wherever no order of
+/// admission is known yet.
+fn person_device(cert: &rtk_proto::DeviceCertificate) -> rtk_types::DeviceId {
+    rtk_proto::qualified_device(cert.principal, cert.device)
 }
 
 fn pending_sends(ctx: &Ctx<'_>, space: SpaceId) -> Result<u64> {

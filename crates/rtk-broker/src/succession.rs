@@ -577,10 +577,14 @@ pub(crate) fn bound(
     person: PrincipalId,
     device: DeviceId,
 ) -> Option<&VerifyingKey> {
+    place(devices, person, device).map(|slot| &devices[&slot].1)
+}
+
+/// Where `devices` holds this person's device.
+pub(crate) fn place(devices: &Devices, person: PrincipalId, device: DeviceId) -> Option<DeviceId> {
     [device, crate::wire::qualified_device(person, device)]
-        .iter()
-        .find_map(|slot| devices.get(slot).filter(|(p, _)| *p == person))
-        .map(|(_, key)| key)
+        .into_iter()
+        .find(|slot| devices.get(slot).is_some_and(|(p, _)| *p == person))
 }
 
 /// Every participant derives the same single voting leaf from the
@@ -2134,11 +2138,16 @@ where
         // open verified the complete certificate against the independently
         // inspected electorate. The fence must still see that exact source.
         cut.matches(&proposal, &source, decision)?;
-        if cut.devices.iter().any(|(d, p)| devices.get(d) != Some(p))
+        let first = &cut.first.certificate.statement;
+        // The new group can keep a shared device number at another place.
+        if cut
+            .devices
+            .values()
+            .any(|agreed| !devices.values().any(|held| held == agreed))
             || source
                 .roster
                 .members
-                .get(&cut.first.certificate.statement.device)
+                .get(&source.roster.slot(first.principal, first.device))
                 .is_none_or(|entry| entry.certificate != cut.first.certificate)
         {
             return Err(fenced());

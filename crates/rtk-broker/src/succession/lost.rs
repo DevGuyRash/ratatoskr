@@ -444,16 +444,9 @@ where
                 return Err(denied());
             }
             plan.verify_agreements(&roster, &accepted.assembly.agreements, accepted.at)?;
-            let mut devices = Devices::new();
-            for agreement in &accepted.assembly.agreements {
-                let id = agreement.statement.device;
-                devices.insert(id, *roster.get(&id).ok_or_else(denied)?);
-            }
-            let (organizer, signer) = devices.get(&opening.statement.device).ok_or_else(denied)?;
-            opening.verify(signer)?;
-            if *organizer != plan.organizer {
-                return Err(denied());
-            }
+            let devices = plan.participants(&roster, &accepted.assembly.agreements)?;
+            let (organizer, device) = (plan.organizer, opening.statement.device);
+            opening.verify(bound(&devices, organizer, device).ok_or_else(denied)?)?;
             let lost = offer.lost.as_ref().ok_or_else(denied)?;
             let (policy, _, _) = offer.rebuilt()?.ok_or_else(denied)?;
             // Nobody can show what was spent, so nothing counts as left. An administrator of the new
@@ -470,7 +463,7 @@ where
             let header = plan.initial_header(&policy, &spent)?;
             let certificate = lost
                 .roster
-                .get(&opening.statement.device)
+                .get(&place(&roster, organizer, device).ok_or_else(denied)?)
                 .ok_or_else(denied)?
                 .clone();
             let first = RosterEntry {

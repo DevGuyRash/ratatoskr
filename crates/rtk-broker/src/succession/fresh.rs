@@ -842,19 +842,53 @@ impl Plan {
         let expected = self.agreement_id()?;
         let mut seen = BTreeSet::new();
         for signed in agreements {
-            let (principal, key) = devices.get(&signed.statement.device).ok_or_else(denied)?;
-            let claim = signed.verify(key)?;
+            let claim = &signed.statement;
+            let key = super::bound(devices, claim.principal, claim.device).ok_or_else(denied)?;
+            signed.verify(key)?;
             if claim.plan != expected
-                || claim.principal != *principal
-                || !self.members.contains(principal)
+                || !self.members.contains(&claim.principal)
                 || claim.expires <= now
-                || !seen.insert(*principal)
+                || !seen.insert(claim.principal)
             {
                 return Err(denied());
             }
         }
         Ok(())
     }
+
+    /// The agreed devices as the new group starts with them. Its organizer comes first and has the
+    /// plain device number. Nobody knows yet who comes first of two others that share one.
+    pub(crate) fn participants(
+        &self,
+        devices: &Devices,
+        agreements: &[Signed<RecoveryAgreement>],
+    ) -> BrokerResult<Devices> {
+        let people: Vec<_> = agreements
+            .iter()
+            .map(|signed| (signed.statement.principal, signed.statement.device))
+            .collect();
+        starting(devices, self.organizer, &people).ok_or_else(denied)
+    }
+}
+
+fn starting(
+    devices: &Devices,
+    organizer: PrincipalId,
+    people: &[(PrincipalId, DeviceId)],
+) -> Option<Devices> {
+    people
+        .iter()
+        .map(|&(person, device)| {
+            let key = super::bound(devices, person, device)?;
+            let shared = people.iter().any(|&(p, d)| d == device && p != person);
+            let place = if shared && person != organizer {
+                crate::wire::qualified_device(person, device)
+            } else {
+                device
+            };
+            Some((place, (person, *key)))
+        })
+        .collect()
 }
 
 /// A checked roster held by the proposed operator. It confers no lease.
@@ -991,5 +1025,42 @@ pub struct Settlement {
 impl Statement for Settlement {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.settlement/1", KeyClass::Device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_second_holder_of_a_device_number_can_open_the_new_group() {
+        let number = DeviceId::from_bytes([7; 16]);
+        let key = |seed| rtk_crypto::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let [first, second, third] = [1, 2, 3].map(|n| PrincipalId::from_bytes([n; 16]));
+        let old = |person| crate::wire::qualified_device(person, number);
+        // In the old group the first person had the plain number.
+        let held = Devices::from([
+            (number, (first, key(1))),
+            (old(second), (second, key(2))),
+            (old(third), (third, key(3))),
+        ]);
+        let people = [first, second, third].map(|person| (person, number));
+        let new = starting(&held, second, &people).unwrap();
+        // In the new one the organizer has it, and nobody is found under anybody else's key.
+        assert_eq!(new.get(&number), Some(&(second, key(2))));
+        assert_eq!(new.len(), 3);
+        for (person, seed) in [(first, 1), (second, 2), (third, 3)] {
+            assert_eq!(
+                crate::succession::bound(&new, person, number),
+                Some(&key(seed))
+            );
+        }
+        let stranger = PrincipalId::from_bytes([4; 16]);
+        assert!(starting(&held, second, &[(stranger, number)]).is_none());
+        // Without a shared number nothing is stored differently than before.
+        let other = DeviceId::from_bytes([8; 16]);
+        let plain = Devices::from([(number, (first, key(1))), (other, (second, key(2)))]);
+        let same = starting(&plain, first, &[(first, number), (second, other)]);
+        assert_eq!(same, Some(plain));
     }
 }
