@@ -147,6 +147,10 @@ This procedure assumes control of the original server and all its signers. It ch
 
 ## Let people and agents join
 
+### Choose who acts in a folder
+
+The first `rtk up` in a directory binds it to the selected profile, including a founding agent or a person using `--person`. Later `rtk up --agent NAME` there leaves the binding alone. Run it in an unbound subdirectory to give that directory its own default. Plain `rtk` follows the nearest binding up the directory tree. `--agent NAME`, `RTK_AGENT` or an API token selects a profile in the same installation. Use the state directory of that installation. A binding from another installation or machine refuses. Automatic inbox hooks stay silent in a person's workspace.
+
 ### Hand out the connection file
 
 From a writable directory of your own, run `sudo cat /srv/ratatoskr/server/connection.toml > connection.toml` and send that public copy any way you like. Return to `/` for server commands. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.

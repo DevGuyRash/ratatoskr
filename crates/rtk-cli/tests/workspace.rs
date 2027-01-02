@@ -128,6 +128,11 @@ async fn inbox_hook_requires_its_own_agent() {
 
     let state = rtk_testkit::private_tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        state.path().join("daemon.toml"),
+        "[consent]\ninitial_direct_introductions = true\n",
+    )
+    .unwrap();
     let directory = state.path().to_str().unwrap();
     let done = |args: &[&str]| {
         let answer = rtk(
@@ -172,6 +177,26 @@ async fn inbox_hook_requires_its_own_agent() {
         }
     }
 
+    if rtk_crypto::MachineId::detect().is_ok() {
+        let nested = work.path().join("second");
+        std::fs::create_dir(&nested).unwrap();
+        let up = rtk(
+            &nested,
+            &["--state-dir", directory, "up", "--agent", "second"],
+        );
+        assert_eq!(
+            up["reply"]["result"]["principal"], second["principal"],
+            "{up}"
+        );
+        let inbox = rtk(&nested, &["--state-dir", directory, "inbox"]);
+        assert!(inbox.to_string().contains("only for second"), "{inbox}");
+        let parent = done(&["inbox"]);
+        assert!(parent.to_string().contains("only for first"), "{parent}");
+        assert_ne!(identity(&nested).device, identity(work.path()).device);
+    }
+
+    // Hooks also run in unrelated, unbound directories.
+    let work = tempfile::tempdir().unwrap();
     let event = work.path().join("event.json");
     std::fs::write(&event, br#"{"hook_event_name":"SessionStart"}"#).unwrap();
     let fire = |selection: Option<(&str, &str)>| {

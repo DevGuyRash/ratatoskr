@@ -42,6 +42,8 @@ rtk up
 rtk up --agent bob
 ```
 
+The first `rtk up` in a folder makes it the default workspace for that agent or person. Adding bob there leaves the default alone. Run `rtk up --agent bob` in a subfolder to make plain `rtk` act as bob there. The nearest bound folder supplies the default. An explicit agent name or API token selects that profile in the same installation.
+
 The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both end with consent information and `Your ID: PRINCIPAL`. For JSON use `rtk --json up` and read `reply.result.principal`.
 
 Keep the installation's daemon running in a second terminal. It says when it is ready. Your agents can share it. For MCP use `rtk-mcp --start-daemon`.

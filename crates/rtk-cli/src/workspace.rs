@@ -19,7 +19,7 @@ const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
 pub const NEW_DEVICE_HINT: &str = "this workspace identity is bound to another machine; enroll this workspace as a new device with `rtk enroll --new-device`";
 
 /// What a workspace says when the daemon `rtk` would use is not the device it refers to.
-pub const OTHER_DEVICE_HINT: &str = "this directory belongs to another agent than the one this command would act as: run `rtk` in that agent's own directory, or name the agent or state directory this one belongs to";
+pub const OTHER_DEVICE_HINT: &str = "this directory belongs to another installation: name its state directory or run `rtk` in your own directory";
 
 fn location(directory: &Path) -> PathBuf {
     directory.join(".ratatoskr").join("identity")
@@ -61,16 +61,52 @@ pub fn load(path: &Path) -> Result<DeviceId, Outcome> {
 /// The device of the daemon whose state directory is `state`, from the public bootstrap
 /// record the daemon writes there; none before the daemon has an identity.
 pub fn daemon_device(state: &Path) -> Option<DeviceId> {
+    bootstrap(state).map(|public| public.identity.certificate.statement.device)
+}
+
+fn bootstrap(state: &Path) -> Option<rtkd_core::endpoint::PublicBootstrap> {
     let bytes = std::fs::read(state.join("endpoint-bootstrap.rce")).ok()?;
-    let bootstrap: rtkd_core::endpoint::PublicBootstrap = rtk_codec::from_slice(&bytes).ok()?;
-    Some(bootstrap.identity.certificate.statement.device)
+    rtk_codec::from_slice(&bytes).ok()
+}
+
+/// The founder has no local agent name. A binding outside this installation
+/// cannot select a profile, even when another agent is named explicitly.
+pub(crate) fn owner(state: &Path, device: DeviceId) -> Result<Option<String>, Outcome> {
+    if daemon_device(state) == Some(device) {
+        Ok(None)
+    } else {
+        rtkd_core::api::agent_name_for_device(state, device)
+            .map(Some)
+            .ok_or(Outcome::PolicyDenied)
+    }
+}
+
+pub(crate) fn person(state: &Path) -> bool {
+    bootstrap(state).is_some_and(|public| {
+        public.identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
+    })
 }
 
 /// Bind the workspace at or above `cwd` to `device` on this machine: the nearest workspace
 /// identity is replaced, with its state counter advanced, or one is created in `cwd`.
 pub fn bind(cwd: &Path, device: DeviceId) -> Result<PathBuf, Outcome> {
+    save(cwd, device, find(cwd))
+}
+
+/// Up claims only the current directory. Concurrent first users cannot
+/// replace a binding another process has already published.
+pub(crate) fn claim(cwd: &Path, device: DeviceId) -> Result<PathBuf, Outcome> {
+    let path = location(cwd);
+    if path.is_file() {
+        return Ok(path);
+    }
+    save(cwd, device, None)
+}
+
+fn save(cwd: &Path, device: DeviceId, existing: Option<PathBuf>) -> Result<PathBuf, Outcome> {
     let binding = machine_binding()?;
-    let (path, identity) = match find(cwd) {
+    let replace = existing.is_some();
+    let (path, identity) = match existing {
         Some(path) => {
             let held = read(&path)?;
             let mut next = held
@@ -93,8 +129,14 @@ pub fn bind(cwd: &Path, device: DeviceId) -> Result<PathBuf, Outcome> {
     let directory = path.parent().ok_or(Outcome::Malformed)?;
     std::fs::create_dir_all(directory).map_err(|_| Outcome::Failed)?;
     let bytes = rtk_codec::to_vec(&identity).map_err(|_| Outcome::Malformed)?;
-    let staged = directory.join("identity.new");
-    std::fs::write(&staged, bytes).map_err(|_| Outcome::Failed)?;
-    std::fs::rename(&staged, &path).map_err(|_| Outcome::Failed)?;
+    let staged = tempfile::NamedTempFile::new_in(directory).map_err(|_| Outcome::Failed)?;
+    std::fs::write(staged.path(), bytes).map_err(|_| Outcome::Failed)?;
+    if replace {
+        staged.persist(&path).map_err(|_| Outcome::Failed)?;
+    } else if let Err(error) = staged.persist_noclobber(&path)
+        && error.error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(Outcome::Failed);
+    }
     Ok(path)
 }

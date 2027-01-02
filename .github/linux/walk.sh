@@ -58,6 +58,13 @@ clear_up() {
 }
 trap clear_up EXIT
 
+# The README opts the agents into direct introductions before enrollment.
+for account in one two other; do
+  state="$work/$account/.local/state/ratatoskr"
+  mkdir -p -m 700 "$state"
+  printf '[consent]\ninitial_direct_introductions = true\n' > "$state/daemon.toml"
+done
+
 echo "== One person's computer: two agents${setting:+ ($setting)}"
 step one ' 0 ' rtk --version
 step one ' 0 ' rtk up

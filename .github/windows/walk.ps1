@@ -12,6 +12,7 @@ $script:failed = @()
 # Runs one command and returns what it printed. A crash leaves a status such as 0xC00000FD.
 function Step([string[]]$Arguments, [int]$Expect = 0, [string]$Contains = '', [int]$Seconds = 180) {
   $info = [Diagnostics.ProcessStartInfo]::new($rtk)
+  $info.WorkingDirectory = $work
   $Arguments | ForEach-Object { $info.ArgumentList.Add($_) }
   $info.RedirectStandardOutput = $info.RedirectStandardError = $info.RedirectStandardInput = $true
   $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -72,7 +73,10 @@ function Stop-Daemon($Daemon) {
 }
 
 $daemon = $null
+Push-Location $work
 try {
+  New-Item -ItemType Directory $env:RTK_STATE_DIR | Out-Null
+  Set-Content -Path (Join-Path $env:RTK_STATE_DIR 'daemon.toml') -Value '[consent]', 'initial_direct_introductions = true' -Encoding utf8NoBOM
   $null = Step '--version' -Contains 'rtk'
   $null = Step '--help' -Contains 'Usage'
   $null = Step '--json', 'role', 'edit', '--unknown' -Expect 2
@@ -92,6 +96,7 @@ try {
   Wait-Inbox '--agent', 'bob', 'inbox' -Contains 'After the restart'
 } finally {
   if ($daemon) { Stop-Daemon $daemon }
+  Pop-Location
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
 if ($script:failed) { Write-Host "$($script:failed.Count) steps failed"; exit 1 }

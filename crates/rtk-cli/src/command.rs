@@ -59,7 +59,9 @@ pub struct Cli {
     /// its operator: socket, credential and identities come from the installation.
     #[arg(long, global = true, env = "RTK_SERVICE", conflicts_with_all = ["start_daemon", "api_token_stdin"])]
     pub service: Option<String>,
-    /// Act as this agent of the installation; `rtk up --agent NAME` adds one.
+    /// Act as this agent of the same installation. Otherwise the nearest bound folder selects
+    /// the profile. The first `rtk up` here binds this folder, even below a bound folder.
+    /// Later `rtk up --agent NAME` adds an agent and keeps the folder's original profile.
     #[arg(
         long,
         global = true,
@@ -5753,29 +5755,23 @@ fn auth_from_stdin() -> Result<Zeroizing<String>, SurfaceError> {
     }
 }
 
-/// §4.4: the workspace identity is checked before anything else runs. Only enrolling the
-/// workspace as a new device proceeds on a machine it is not bound to, and the workspace acts
-/// only through the daemon of the device it refers to.
-fn workspace_refusal(
+fn workspace_agent(
     socket: &Path,
     state_dir: Option<&Path>,
-    agent: Option<&str>,
     explicit_socket: bool,
-) -> Option<(Outcome, &'static str)> {
-    let cwd = std::env::current_dir().ok()?;
-    let path = crate::workspace::find(&cwd)?;
-    let device = match crate::workspace::load(&path) {
-        Ok(device) => device,
-        Err(outcome) => return Some((outcome, crate::workspace::NEW_DEVICE_HINT)),
-    };
-    let daemon = daemon_state_for_socket(socket, state_dir, explicit_socket)
+) -> Result<Option<String>, (Outcome, &'static str)> {
+    let Some(path) = std::env::current_dir()
         .ok()
-        .and_then(|state| match agent {
-            Some(agent) => rtkd_core::api::agent_directory(&state, agent),
-            None => Some(state),
-        })
-        .and_then(|state| crate::workspace::daemon_device(&state));
-    (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
+        .and_then(|cwd| crate::workspace::find(&cwd))
+    else {
+        return Ok(None);
+    };
+    let device = crate::workspace::load(&path)
+        .map_err(|outcome| (outcome, crate::workspace::NEW_DEVICE_HINT))?;
+    let state = daemon_state_for_socket(socket, state_dir, explicit_socket)
+        .map_err(|_| (Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))?;
+    crate::workspace::owner(&state, device)
+        .map_err(|outcome| (outcome, crate::workspace::OTHER_DEVICE_HINT))
 }
 
 async fn run_hook(cli: &Cli) -> Result<(), (Outcome, String)> {
@@ -5819,27 +5815,23 @@ async fn hook_client(
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
     let refused = |error: SurfaceError| (error.outcome(), error.to_string());
+    let state = daemon_state_for_socket(&socket, cli.state_dir.as_deref(), cli.socket.is_some())
+        .map_err(refused)?;
+    let mut name = cli.agent.clone();
+    if let Some(device) = device {
+        let owner = crate::workspace::owner(&state, device)
+            .map_err(|outcome| (outcome, crate::workspace::OTHER_DEVICE_HINT.to_owned()))?;
+        if owner.is_none() && crate::workspace::person(&state) {
+            return Ok(None);
+        }
+        name = name.or(owner);
+    }
     if let Some(client) = SurfaceClient::from_environment(&socket).map_err(refused)? {
         if cli.agent.is_some() {
             return Err(refused(SurfaceError::TwoAgents));
         }
         return Ok(Some(client));
     }
-    let state = daemon_state_for_socket(&socket, cli.state_dir.as_deref(), cli.socket.is_some())
-        .map_err(refused)?;
-    let name = match (&cli.agent, device) {
-        (Some(name), _) => Some(name.clone()),
-        (None, Some(device)) if crate::workspace::daemon_device(&state) == Some(device) => None,
-        (None, Some(device)) => Some(
-            rtkd_core::api::agent_name_for_device(&state, device).ok_or_else(|| {
-                (
-                    Outcome::PolicyDenied,
-                    crate::workspace::OTHER_DEVICE_HINT.to_owned(),
-                )
-            })?,
-        ),
-        (None, None) => return Ok(None),
-    };
     let agent = name.as_deref().map(|name| crate::session::Agent {
         name,
         create: false,
@@ -6365,18 +6357,18 @@ where
     let new_device = operation == OperationId::Enroll
         && serde_json::from_slice::<Value>(&invocation.arguments)
             .is_ok_and(|value| value["new_device"] == true);
-    if !new_device
-        && let Some((outcome, reason)) = workspace_refusal(
-            &socket,
-            cli.state_dir.as_deref(),
-            cli.agent.as_deref(),
-            explicit_socket,
-        )
-    {
-        let value = reported(operation, outcome, Some(reason));
-        emit_line(render(&value, cli.json));
-        return response_exit_code(&value);
-    }
+    let workspace = if new_device {
+        None
+    } else {
+        match workspace_agent(&socket, cli.state_dir.as_deref(), explicit_socket) {
+            Ok(name) => name,
+            Err((outcome, reason)) => {
+                let value = reported(operation, outcome, Some(reason));
+                emit_line(render(&value, cli.json));
+                return response_exit_code(&value);
+            }
+        }
+    };
     if let Some(ticket) = approval {
         let state = cli.state_dir.unwrap_or_else(crate::default_state_dir);
         let value = rtkd_core::roles::approve_device_code(&state, &ticket, &invocation.arguments)
@@ -6528,11 +6520,15 @@ where
     } else if operation.spec().build_refusal().is_some() {
         SurfaceClient::new(socket, server_uid, "")
     } else {
-        let mut agent = cli.agent.as_deref().map(|name| crate::session::Agent {
-            name,
-            create: operation == OperationId::Up,
-            ticket: invitation.as_ref().map(|text| text.trim()),
-        });
+        let mut agent =
+            cli.agent
+                .as_deref()
+                .or(workspace.as_deref())
+                .map(|name| crate::session::Agent {
+                    name,
+                    create: operation == OperationId::Up,
+                    ticket: invitation.as_ref().map(|text| text.trim()),
+                });
         // The owner decides what an agent accepts, so the request names it and is not made as it.
         if let Some(crate::session::Decision::Consent(request)) = &mut invocation.decision {
             request.agent = agent.take().map(|agent| agent.name.to_owned());
@@ -7116,15 +7112,19 @@ where
         // An installed service is nobody's workspace: its identity lives in its own state.
         let enrollment =
             operation == OperationId::Enroll && value["reply"]["result"]["credential"].is_string();
-        let named_agent = operation == OperationId::Up && cli.agent.is_some();
-        if (enrollment || named_agent)
+        if (enrollment || operation == OperationId::Up)
             && cli.service.is_none()
             && value["reply"]["status"] == "completed"
             && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
             )
-            && crate::workspace::bind(&cwd, device).is_err()
+            && (if enrollment {
+                crate::workspace::bind(&cwd, device)
+            } else {
+                crate::workspace::claim(&cwd, device)
+            })
+            .is_err()
         {
             // The device is enrolled, which nothing takes back: only the workspace's reference to
             // it could not be kept.

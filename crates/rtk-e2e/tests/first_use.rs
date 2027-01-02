@@ -3094,10 +3094,25 @@ fn readme_agents_share_one_folder() {
         home.done(None, &["send", "--space", space, "--text", greeting]);
         home.eventually(greeting, || {
             home.done(None, &["--agent", "bob", "inbox"])["messages"]
-                .as_array().unwrap().iter().find(|m| m["text"] == greeting).cloned()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["text"] == greeting)
+                .cloned()
         });
         if greeting == "Hello bob" {
-            home.done(None, &["--agent", "bob", "send", "--space", space, "--text", "Hello yourself"]);
+            home.done(
+                None,
+                &[
+                    "--agent",
+                    "bob",
+                    "send",
+                    "--space",
+                    space,
+                    "--text",
+                    "Hello yourself",
+                ],
+            );
             home.receives(None, "Hello yourself");
             home.stop_daemon();
             home.run_daemon();
@@ -3115,7 +3130,11 @@ fn readme_person_and_helper_share_one_folder() {
     let dm = ["--agent", "helper", "dm", person];
     assert_eq!(home.refused(None, &dm), "ceremony-required");
     let held = home.eventually("the person's airlock", || {
-        home.done(None, &["airlock", "list"])["held"].as_array().unwrap().first().cloned()
+        home.done(None, &["airlock", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .first()
+            .cloned()
     });
     let proposal = text(&held, "proposal");
     let shown = home.shared_shell(None, &["confirm", proposal]);
@@ -3123,8 +3142,13 @@ fn readme_person_and_helper_share_one_folder() {
     let approved = home.shared_shell(None, &["confirm", proposal, "--code", code]);
     assert_eq!(approved["outcome"], "durably-queued", "{approved}");
     home.eventually("helper reaches the person", || {
-        home.rtk(None, &dm)["result"]["space"].as_str().map(str::to_owned)
+        home.rtk(None, &dm)["result"]["space"]
+            .as_str()
+            .map(str::to_owned)
     });
     let hook = home.command(None, &["inbox", "hook"]).output().unwrap();
-    assert!(hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty(), "{hook:?}");
+    assert!(
+        hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty(),
+        "{hook:?}"
+    );
 }
