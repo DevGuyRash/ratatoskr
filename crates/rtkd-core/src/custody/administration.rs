@@ -291,3 +291,69 @@ pub(crate) async fn restore_installed(
         _ => Err(Error::malformed("custody restore response")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_identity::RecoveryCode;
+    use rtk_types::Timestamp;
+
+    /// §7.9, §4.11: after the administrator compared the signer once, the custodian follows that
+    /// signer to a backup code it names, and never back to an older one. It does not take the word of
+    /// a code for itself.
+    #[test]
+    fn the_compared_signer_names_a_backup_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let administered = Administered {
+            service: Service::Endpoint,
+            kept: super::super::room::Kept::open(directory.path()).unwrap(),
+            updating: Mutex::new(()),
+        };
+        let principal = PrincipalId::from_bytes([3; 16]);
+        let [signer, one, two] = [(); 3].map(|()| RecoveryCode::generate(&mut rtk_crypto::OsRng));
+        let key = |code: &RecoveryCode| code.backup_key().public_key();
+        let named = |code: &RecoveryCode, at| {
+            let statement = BackupKeyBinding {
+                principal,
+                key: key(code),
+                made_at: Some(Timestamp::from_millis(at)),
+                code: None,
+            };
+            Signed {
+                signature: signer.sign(&statement).unwrap(),
+                statement,
+            }
+        };
+        let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
+            principal,
+            new_key: signer.verifying_key(),
+            backup_key: None,
+            old_key: None,
+            rotated_at: Timestamp::from_millis(1),
+        };
+        let rotations = [Signed {
+            signature: signer.sign(&rotation).unwrap(),
+            statement: rotation,
+        }];
+        let first = named(&one, 10);
+        administered
+            .compare(signer.verifying_key(), first.clone())
+            .unwrap();
+        let seals = |code: &RecoveryCode, named: Option<&_>| {
+            administered.seals_to(key(code), &rotations, named)
+        };
+        assert!(seals(&one, None));
+        assert!(!seals(&two, None));
+
+        let own = two
+            .bind_backup_code(principal, Timestamp::from_millis(20), None)
+            .unwrap();
+        assert!(!seals(&two, Some(&own)));
+        let newer = named(&two, 20);
+        assert!(seals(&two, Some(&newer)));
+        assert!(!seals(&one, Some(&first)), "an older word does not return");
+        assert!(seals(&two, None), "it is kept");
+    }
+}

@@ -1727,7 +1727,7 @@ impl CustodianPeer {
             Answer::Refused(Outcome::CapabilityAbsent) if matches!(self, Self::Service(_)) => {
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
-                    "the installed custodian cannot verify the code that opens this backup, so it made none. Finish device admission with the original answer and comparison code, then check the identity journal and retry. For a backup code that an external recovery key signed, an administrator gives what `rtkd recovery backup-code` printed to `rtkd install --backup-key SERVICE=FILE`",
+                    "the installed custodian cannot verify the code that opens this backup, so it made none. Finish device admission with the original answer and comparison code, then check the identity journal and retry. For a backup code that an external recovery key signed, an administrator gives what `rtkd recovery backup-code` printed to `rtkd install --system --backup-key SERVICE=FILE`",
                 ))
             }
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custody backup")),

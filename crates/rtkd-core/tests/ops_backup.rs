@@ -16,7 +16,10 @@ use rtk_proto::{
 };
 use rtk_sdk::Compose;
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, MessageRef, Outcome, SpaceId, Timestamp};
-use rtkd_core::endpoint::EndpointRuntime;
+use rtkd_core::{
+    endpoint::EndpointRuntime,
+    recovery::{NewBackupCode, backup_code_offered},
+};
 
 /// The backup's own key, as the holder of `code` unwraps it on a device of their own.
 fn unwrapped(backup: &[u8], code: &RecoveryCode) -> Vec<u8> {
@@ -155,6 +158,54 @@ async fn a_backup_restores_contacts_and_opted_in_history_and_never_loosens_conse
         .call::<ops::BackupCreate>(&create(BackupHistory::None, None, expires))
         .await;
     assert_eq!(outcome(refused.reply), Outcome::CapabilityAbsent);
+    // Nor is a passphrase enough: whoever forgets it would have nothing. The refusal says how to get
+    // a backup code, and with that one both open the backup.
+    let phrase = upload(&b, 10, b"lantern orbit canyon velvet harbor").await;
+    let refused = b
+        .call::<ops::BackupCreate>(&create(BackupHistory::None, Some(phrase), expires))
+        .await;
+    let Reply::Reported {
+        outcome, reason, ..
+    } = refused.reply
+    else {
+        panic!("a backup without a code was made");
+    };
+    assert_eq!(outcome, Outcome::CapabilityAbsent);
+    assert_eq!(
+        backup_code_offered(&reason.unwrap()),
+        Some(bob.principal())
+    );
+    let paper = NewBackupCode::make(bob.principal());
+    let mut request = create(BackupHistory::None, Some(phrase), expires);
+    request.recovery_key = Some(serde_json::from_value(paper.recovery_key().unwrap().into()).unwrap());
+    let own = api::completed(b.call::<ops::BackupCreate>(&request).await);
+    let named = paper.name().unwrap();
+    assert!(own.notices.iter().any(|said| {
+        said.contains(&format!("Your backup code named {named} opens this backup"))
+            && said.contains("If you lose the code, only its passphrase or passkey does")
+    }));
+    let own = download(&b, &own.backup).await;
+    let written = rtkd_core::recovery::typed(&paper.written()).unwrap();
+    let opened = unwrapped(&own, &RecoveryCode::from_bytes(written.as_ref()).unwrap());
+    let inspected = api::completed(
+        b.call::<ops::BackupManage>(&BackupManageRequest::List {
+            files: vec![upload(&b, 11, &own).await],
+            at_authority: false,
+        })
+        .await,
+    );
+    assert_eq!(inspected.backups[0].opens, ["backup-code", "passphrase"]);
+    assert_eq!(inspected.backups[0].recovery_key, Some(named));
+    let restored = api::completed(
+        b.call::<ops::BackupRestore>(&BackupRestoreRequest {
+            backup: Some(upload(&b, 12, &own).await),
+            key: BackupKey::Recovery {
+                upload: upload(&b, 13, &opened).await,
+            },
+        })
+        .await,
+    );
+    assert_eq!(restored.messages, 0);
     let code = bob.endpoint().unsaved_recovery_code().await.unwrap();
     let code = RecoveryCode::from_bytes(&code.unwrap()).unwrap();
     bob.endpoint().recovery_code_saved().await.unwrap();

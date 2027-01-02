@@ -209,6 +209,79 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
     }
 }
 
+/// §7.9, §4.11: a backup code of its own takes the place of a recovery code that nobody has on paper
+/// or that cannot exist. What nobody but this computer vouches for never takes the place of what the
+/// recovery signer said, and the code named last counts.
+#[tokio::test]
+async fn a_backup_code_counts_on_the_word_of_the_recovery_signer_or_of_this_computer_alone() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let mut alice = Member::enroll(&pki, 9_522, PrincipalKind::Human).await;
+    let principal = alice.principal;
+    let code = with_code(&mut alice).await;
+    let sdk = &alice.endpoint;
+    let backup = |seed| RecoveryCode::generate(&mut SeededRng::from_u64(seed));
+    let key = |seed| backup(seed).backup_key().public_key();
+    let later = |minutes| pki.now().saturating_add(DurationMs::from_mins(minutes));
+    let here = |seed, at| backup(seed).bind_backup_code(principal, at, None).unwrap();
+    let recipient = async || sdk.backup_recipient().await.unwrap();
+    let refused = async |binding, here| {
+        let refused = sdk.bind_backup_key(binding, here).await;
+        refused.unwrap_err().outcome()
+    };
+
+    // An installed service takes no such word. A user installation does while nobody has the
+    // recovery code.
+    assert_eq!(recipient().await, BackupRecipient::Unwritten);
+    let first = here(51, pki.now());
+    assert_eq!(
+        refused(first.clone(), false).await,
+        Outcome::SignatureInvalid
+    );
+    sdk.bind_backup_key(first.clone(), true).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(51)));
+    sdk.bind_backup_key(here(52, later(1)), true).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(52)));
+    assert_eq!(refused(first, true).await, Outcome::PolicyDenied);
+    let dated = here(53, later(60 * 24 * 365));
+    assert_eq!(refused(dated, true).await, Outcome::PolicyDenied);
+
+    // The recovery code on paper is better than that, and nothing here overrules it.
+    sdk.recovery_code_saved().await.unwrap();
+    let own = code.backup_key().public_key();
+    assert_eq!(recipient().await, BackupRecipient::Code(own));
+    assert_eq!(
+        refused(here(54, later(2)), true).await,
+        Outcome::PolicyDenied
+    );
+
+    // A signer that only signs names a backup code, also on an installed service.
+    let signed = |by: &RecoveryCode, seed, at| {
+        let statement = rtk_identity::BackupKeyBinding {
+            principal,
+            key: key(seed),
+            made_at: Some(at),
+            code: None,
+        };
+        Signed {
+            signature: by.sign(&statement).unwrap(),
+            statement,
+        }
+    };
+    let first = signed(&code, 55, pki.now());
+    assert_eq!(
+        refused(signed(&backup(55), 55, pki.now()), true).await,
+        Outcome::SignatureInvalid
+    );
+    sdk.bind_backup_key(first.clone(), false).await.unwrap();
+    assert_eq!(recipient().await, BackupRecipient::Own(key(55)));
+    let second = signed(&code, 56, later(1));
+    sdk.bind_backup_key(second.clone(), false).await.unwrap();
+    assert_eq!(refused(first, false).await, Outcome::PolicyDenied);
+    assert_eq!(recipient().await, BackupRecipient::Own(key(56)));
+    assert_eq!(sdk.backup_key_binding().await.unwrap(), Some(second));
+}
+
 /// §4.6, §6.11: a device whose recovery met an objection is still a device of the person, and does
 /// not get into their note-to-self, although the person invites their own devices there.
 #[tokio::test]

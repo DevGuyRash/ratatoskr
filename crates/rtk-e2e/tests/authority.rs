@@ -1396,6 +1396,7 @@ async fn register_opaque(
             device: human.device,
             expiry: expiry(),
             remove: None,
+            read: false,
         };
         let (AuthorityResponse::BackupStatus(status), _) = daemon
             .call(AuthorityRequest::Opaque(OpaqueOperation::Backup(

@@ -2121,6 +2121,12 @@ fn a_team_space_spans_two_machines() {
     phone.finish(&rtkd(), &admitted);
     // The authority reads of the device and declares its class in its own time.
     let team = ada.wait_for(&create, |made| made["space"].as_str().map(str::to_owned));
+    // §7.9: the phone showed the code before it gave back what links it, so this computer knows it
+    // without being told.
+    let backup = ["backup", "create", "--output-dir", "../../linked"];
+    ada.wait_for(&backup, |made| made["notices"].is_array().then_some(()));
+    let args = ["open-backup", "--backup", "linked", "--key-file", "linked-key"];
+    ada.with_code(&args, phone.code()).unwrap();
     ada.done(&["invite", &team, &bob_id]);
     let ask = json!({ "space": team }).to_string();
     bob.wait_for(&["space", "get", "--args", &ask], |space| {

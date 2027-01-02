@@ -125,3 +125,39 @@ impl<'a> AuthorityBackup<'a> {
             .map_err(domain)
     }
 }
+
+#[cfg(all(test, feature = "opaque"))]
+mod tests {
+    use super::*;
+    use rtk_types::{HasOutcome, Outcome};
+
+    /// §4.11, §7.9: the code and the passphrase each open the copy. What the server could alter
+    /// beside it opens nothing, and an earlier copy is told apart.
+    #[test]
+    fn a_code_and_a_passphrase_each_open_the_copy() {
+        let code = X25519Secret::generate(&mut rtk_crypto::OsRng);
+        let other = X25519Secret::generate(&mut rtk_crypto::OsRng);
+        let passphrase = AeadKey::generate(&mut rtk_crypto::OsRng);
+        let principal = PrincipalId::from_bytes([7; 16]);
+        let file = b"what rtk backup create wrote";
+        let mut sealed = seal(principal, (code.public_key(), true), &passphrase, file).unwrap();
+        assert!(sealed.len() < file.len() + OVERHEAD);
+
+        let copy = AuthorityBackup::parse(&sealed).unwrap().unwrap();
+        assert_eq!(copy.opened_by(), (code.public_key(), true));
+        for key in [copy.key_by(&code), copy.key_under(&passphrase)] {
+            assert_eq!(copy.open(&key.unwrap()).unwrap().as_slice(), file);
+        }
+        let refused = |key: Result<Zeroizing<Vec<u8>>>| key.unwrap_err().outcome();
+        assert_eq!(refused(copy.key_by(&other)), Outcome::DecryptFailed);
+        let wrong = AeadKey::generate(&mut rtk_crypto::OsRng);
+        assert_eq!(refused(copy.key_under(&wrong)), Outcome::DecryptFailed);
+
+        let mut relabelled = AuthorityBackup::parse(&sealed).unwrap().unwrap();
+        relabelled.header.backup_code = false;
+        assert_eq!(refused(relabelled.key_by(&code)), Outcome::DecryptFailed);
+        assert!(AuthorityBackup::parse(&[9; 64]).unwrap().is_none());
+        sealed.truncate(FORM.len() + 2);
+        assert!(AuthorityBackup::parse(&sealed).is_err());
+    }
+}

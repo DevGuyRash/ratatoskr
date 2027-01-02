@@ -330,6 +330,24 @@ impl Endpoint {
         .await
     }
 
+    /// Whether the code of a person's own device that is linked now takes the place of the one made
+    /// here ([`Self::replace_unreleased_code`]), or of the one that is made before that.
+    pub async fn replaces_code_on_link(&self) -> Result<bool> {
+        self.run(|ctx| {
+            let principal = ctx.principal()?;
+            if crate::first_code::foreign(ctx)?.is_some() {
+                return Ok(false);
+            }
+            if made_here(ctx, principal)?.is_some() {
+                return unwritten(ctx, principal);
+            }
+            // Only the first device, while it is alone, binds a signer (§4.6).
+            Ok(crate::facts::load(ctx.tx, principal)?
+                .is_some_and(|facts| facts.recovery_key.is_none() && facts.chain.len() == 1))
+        })
+        .await
+    }
+
     /// On the agent's machine: put `next`, the code of the person's own device, in the place of the
     /// one made here, and destroy that. Nobody ever wrote it down, and whoever can read this
     /// machine's key store could recover with it. Whether there was one; a code that was handed over
