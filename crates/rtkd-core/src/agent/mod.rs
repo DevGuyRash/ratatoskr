@@ -9,9 +9,11 @@
 //!
 //! The SDK decides what is due and what a run's end means for its wakes. The keeper process
 //! owns the agent. This module connects the two and settles what an earlier daemon left. On a
-//! system install the keeper runs in the operator's session, by way of the [`starter`].
+//! system install an administrator can name confined programs. Other agents use the [`starter`].
 pub(crate) mod briefing;
 mod file_drop;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod installed;
 pub mod keeper;
 #[cfg(any(
     target_os = "linux",
@@ -61,11 +63,24 @@ const MAX_WAKES: usize = 64;
 
 /// What each configured agent's adapter is doing, for `adapter.status`.
 #[derive(Default)]
-pub struct Adapters(Mutex<BTreeMap<PrincipalId, dto::AdapterView>>);
+pub struct Adapters {
+    views: Mutex<BTreeMap<PrincipalId, dto::AdapterView>>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    installed: installed::Installed,
+}
 
 impl Adapters {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) async fn confines(&self, runtime: &EndpointRuntime) -> bool {
+        self.installed.confines(runtime).await
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn outside(&self, principal: PrincipalId) {
+        self.installed.outside(principal);
+    }
     fn update(&self, principal: PrincipalId, change: impl FnOnce(&mut dto::AdapterView)) {
-        let mut agents = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut agents = self.views.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(view) = agents.get_mut(&principal) {
             change(view);
         }
@@ -104,14 +119,14 @@ impl Adapters {
         });
     }
     fn set(&self, view: dto::AdapterView) {
-        self.0
+        self.views
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(view.principal, view);
     }
     /// The view of `principal`, or of an agent nothing is configured for.
     pub(crate) fn view(&self, principal: PrincipalId) -> dto::AdapterView {
-        self.0
+        self.views
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&principal)
@@ -156,6 +171,8 @@ pub enum Host {
 struct Found {
     state: Recovered,
     recorded: bool,
+    #[serde(default)]
+    confined: bool,
 }
 impl Found {
     fn of(directory: &Path, endpoint: Option<&rtk_sdk::Endpoint>) -> Result<Self> {
@@ -170,6 +187,7 @@ impl Found {
         Ok(Self {
             state,
             recorded: directory.exists(),
+            confined: false,
         })
     }
 }
@@ -260,6 +278,9 @@ struct Agent {
     state_dir: PathBuf,
     config: AgentConfig,
     host: Host,
+    /// Retained for list checks even when the installation supplies its own keeper.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    installation: Option<starter::Reach>,
     /// What its user calls it; `None` is the installation's own agent.
     #[cfg_attr(
         not(any(
@@ -277,7 +298,13 @@ impl Agent {
     fn startable(&self, adapters: &Adapters) -> bool {
         match &self.host {
             Host::Here => {
-                let _ = adapters;
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                if self.installation.is_some() {
+                    adapters.update(self.runtime.principal(), |view| {
+                        view.wake_tier = WakeTier::D;
+                        view.unavailable = no_tier_c(&self.config);
+                    });
+                }
                 true
             }
             #[cfg(any(
@@ -302,13 +329,38 @@ impl Agent {
     }
     /// Wait until something can start the agent; `false` when the daemon stops first.
     async fn until_startable(&self, adapters: &Adapters, stop: &CancellationToken) -> bool {
-        while !self.startable(adapters) {
+        loop {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if self.installation.is_some()
+                && let Err(reason) = self.check_list().await
+            {
+                let principal = self.runtime.principal();
+                adapters.installed.forget(principal);
+                adapters.update(principal, |view| {
+                    if view.wake_tier != WakeTier::E {
+                        note!(
+                            Refused,
+                            Step::Agent,
+                            "the installed agent list or workspace is no longer usable",
+                            principal
+                        );
+                    }
+                    view.wake_tier = WakeTier::E;
+                    view.unavailable = Some(refusal(&self.config, reason));
+                });
+                tokio::select! {
+                    () = stop.cancelled() => return false,
+                    () = tokio::time::sleep(TICK) => continue,
+                }
+            }
+            if self.startable(adapters) {
+                return true;
+            }
             tokio::select! {
                 () = stop.cancelled() => return false,
                 () = self.host.connected() => {}
             }
         }
-        true
     }
 }
 
@@ -333,6 +385,12 @@ impl AgentWorker {
             windows
         ))]
         if let Host::Session(reach) = &host {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            context
+                .lifecycle
+                .adapters
+                .installed
+                .watch(&context, worker.stop.clone());
             let listening = reach.starter().listen(context.clone(), worker.stop.clone());
             worker.tasks.spawn(listening);
         }
@@ -377,6 +435,8 @@ impl AgentWorker {
                 config,
                 host,
                 name,
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                installation: None,
             };
             let obstacle = if !agent.host.is_here() {
                 // This file can be written through the service's API, and by the service.
@@ -400,6 +460,8 @@ impl AgentWorker {
                     )
                 })
             };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let (agent, obstacle) = agent.configured(obstacle);
             worker.add(&context, agent, obstacle, &slots);
         }
         Ok(worker)
@@ -855,6 +917,9 @@ async fn run_once(
             activation.needs_controller = None;
         }
     });
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    adapters.installed.forget(principal);
+    let (observed, class) = tokio::sync::watch::channel(None);
     let token = context
         .agents
         .lend_run(
@@ -862,13 +927,20 @@ async fn run_once(
             RunBinding {
                 endpoint: agent.runtime.clone(),
                 state_dir: agent.state_dir.clone(),
-                class: RunClass::UNCONFINED,
+                class,
             },
         )
         .await?;
     let id = token.id();
-    let end = launch_and_wait(context, agent, stop, run, &wakes, token).await;
+    let end = launch_and_wait(context, agent, stop, run, &wakes, token, observed).await;
     context.agents.withdraw_run(&context.tokens, id).await;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if !end
+        .as_ref()
+        .is_ok_and(|end| !end.fault && end.run.is_some())
+    {
+        adapters.installed.forget(principal);
+    }
     let end = end?;
     endpoint
         .finish_activation(run, end.settlement)
@@ -958,7 +1030,10 @@ impl Ready {
             ))]
             Self::Session(reach, custodian, order) => {
                 let run = order.run;
+                let container = reach.container();
                 Ok(reach.start(order).await?.map(|()| Process::Session {
+                    container,
+                    confined: false,
                     reach,
                     run,
                     custodian,
@@ -979,6 +1054,8 @@ enum Process {
     ))]
     Session {
         reach: starter::Reach,
+        container: Option<starter::Container>,
+        confined: bool,
         run: ActivationId,
         /// How far the service's custodian is from an agent in a container of its own.
         custodian: CustodianClass,
@@ -994,7 +1071,16 @@ impl Process {
                 target_os = "freebsd",
                 windows
             ))]
-            Self::Session { reach, run, .. } => Ok(reach.find(*run).await?.state),
+            Self::Session {
+                reach,
+                run,
+                confined,
+                ..
+            } => {
+                let found = reach.find(*run).await?;
+                *confined = found.confined;
+                Ok(found.state)
+            }
         }
     }
     /// The class its construction earns, where this daemon's own keeper built it, or where the agent
@@ -1010,11 +1096,21 @@ impl Process {
                 windows
             ))]
             Self::Session {
-                reach, custodian, ..
-            } => reach.contains().then_some(RunClass {
-                enforcement: EnforcementClass::X2,
-                custodian: *custodian,
-            }),
+                reach,
+                container,
+                confined,
+                custodian,
+                ..
+            } => {
+                if !reach.contains() {
+                    return Some(RunClass::UNCONFINED);
+                }
+                (*confined && container.as_ref().is_some_and(starter::Container::current))
+                    .then_some(RunClass {
+                        enforcement: EnforcementClass::X2,
+                        custodian: *custodian,
+                    })
+            }
         }
     }
     async fn stop(&mut self) -> Result<()> {
@@ -1055,10 +1151,14 @@ async fn prepare(
         RUN_LIMIT,
     )
     .await?;
-    let authorized = Authorized::by(
+    let endpoint = agent.runtime.endpoint();
+    let authorized = Authorized::by_traced(
         agent.runtime.principal(),
         wakes.iter().map(|wake| &wake.evidence),
         &briefing,
+        endpoint
+            .decision_trace()
+            .map(|sink| (sink.as_ref(), endpoint.now())),
     )
     .map_err(domain)?;
     let ready = match &agent.host {
@@ -1108,9 +1208,9 @@ async fn launch_and_wait(
     run: ActivationId,
     wakes: &[WokenMessage],
     token: rtk_ipc::ClientToken,
+    observed: tokio::sync::watch::Sender<Option<RunClass>>,
 ) -> Result<Ended> {
     let endpoint = agent.runtime.endpoint();
-    let id = token.id();
     let (ready, shown, references) = match prepare(context, agent, run, wakes, &token).await {
         Ok(prepared) => prepared,
         // A message that cannot be read is named as that in the briefing, so what fails here is
@@ -1134,6 +1234,16 @@ async fn launch_and_wait(
         return Err(domain(error));
     }
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Err(reason) = agent.check_list().await {
+        note!(
+            Refused,
+            Step::Agent,
+            "the installed agent lists do not permit this launch",
+            principal = agent.runtime.principal()
+        );
+        return Ok(Ended::fault(reason));
+    }
     let mut process = match ready.launch().await? {
         Ok(process) => process,
         Err(reason) => {
@@ -1162,13 +1272,37 @@ async fn launch_and_wait(
     tokio::pin!(halt);
     let mut halted = false;
     loop {
+        let state = process.poll().await?;
         if class.is_none()
             && let Some(real) = process.class()
         {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let real = if agent.installation.is_some()
+                && agent.host.is_here()
+                && real.enforcement == EnforcementClass::X2
+            {
+                RunClass {
+                    custodian: context.current_classes().await.custodian,
+                    ..real
+                }
+            } else {
+                real
+            };
             class = Some(real);
-            context.agents.classify_run(id, real).await;
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if real.enforcement == EnforcementClass::X2
+                && agent.config.file_drop.is_none()
+                && agent.config.terminal.is_none()
+            {
+                context
+                    .lifecycle
+                    .adapters
+                    .installed
+                    .observe(agent, &process);
+            }
+            observed.send_replace(class);
         }
-        match process.poll().await? {
+        match state {
             Recovered::Ended(end) => {
                 let end = match end {
                     RunEnd::Interrupted if halted => RunEnd::Stopped,
@@ -1235,6 +1369,30 @@ async fn settings(
     let (Some(command), Some(workspace)) = (&config.command, &config.workspace) else {
         return Err(Error::malformed("agent command"));
     };
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if agent.installation.is_some() {
+        return Ok(RunSettings {
+            command: command.clone(),
+            workspace: workspace.clone(),
+            confined: true,
+            limit_ms: config.run_limit.as_millis(),
+            environment: Environment(vec![
+                ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+                (
+                    "RTK_API_SOCKET".into(),
+                    crate::service::Service::Endpoint
+                        .keeper_socket()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (
+                    "RTK_API_TOKEN".into(),
+                    token.authorization_header().as_str().to_owned(),
+                ),
+            ]),
+            excluded_cores: excluded_cores(context).await?,
+        });
+    }
     Ok(RunSettings {
         command: command.clone(),
         workspace: workspace.clone(),

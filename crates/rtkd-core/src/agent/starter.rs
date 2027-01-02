@@ -86,6 +86,9 @@ pub(super) struct Order {
 enum Ask {
     /// Whether the starter is there.
     Pulse,
+    /// No run data goes to the session for an administrator-listed agent.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    CheckAbsent(PrincipalId, Option<String>),
     Start(Box<Order>),
     Stop(ActivationId),
     State(ActivationId),
@@ -126,12 +129,31 @@ type Whom = Option<PrincipalId>;
 /// The connection to a starter. It is empty once a question on it went unanswered.
 type Link = Arc<Mutex<Option<LocalStream>>>;
 
+/// Only the same authenticated container connection can vouch for a previous run.
+#[derive(Clone)]
+pub(super) struct Container {
+    reach: Reach,
+    link: std::sync::Weak<Mutex<Option<LocalStream>>>,
+}
+impl Container {
+    pub(super) fn current(&self) -> bool {
+        self.reach
+            .starter
+            .links
+            .borrow()
+            .get(&self.reach.whom)
+            .is_some_and(|link| self.link.ptr_eq(&Arc::downgrade(link)))
+    }
+}
+
 /// The starters of an installed service's operator that are connected.
 pub struct Starter {
     listener: PeerListener,
     /// Whether each agent has a container of its own.
     containers: bool,
     links: tokio::sync::watch::Sender<BTreeMap<Whom, Link>>,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    programs: Option<std::result::Result<Programs, String>>,
 }
 
 impl Starter {
@@ -153,6 +175,9 @@ impl Starter {
         Ok(Arc::new(Self {
             listener: PeerListener::bind_for(socket, &[account]).await?,
             containers,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            programs: (!containers && socket == Service::Endpoint.starter_socket())
+                .then(Programs::installed),
             links: tokio::sync::watch::Sender::default(),
         }))
     }
@@ -315,6 +340,9 @@ async fn contained(
 pub struct Reach {
     starter: Arc<Starter>,
     whom: Whom,
+    // Once a collision is reported, disconnecting the session cannot clear it.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    conflict: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Reach {
     /// For the service itself, which has not said yet which agent it means.
@@ -322,12 +350,16 @@ impl Reach {
         Self {
             starter,
             whom: None,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            conflict: Default::default(),
         }
     }
     pub(super) fn of(&self, agent: PrincipalId) -> Self {
         Self {
             starter: self.starter.clone(),
             whom: self.starter.containers.then_some(agent),
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            conflict: Default::default(),
         }
     }
     pub(super) fn starter(&self) -> Arc<Starter> {
@@ -337,6 +369,89 @@ impl Reach {
     pub(super) fn contains(&self) -> bool {
         self.whom.is_some()
     }
+    pub(super) fn container(&self) -> Option<Container> {
+        self.whom?;
+        Some(Container {
+            reach: self.clone(),
+            link: Arc::downgrade(self.starter.links.borrow().get(&self.whom)?),
+        })
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn installed(&self) -> bool {
+        self.starter.programs.is_some()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn current(&self) -> bool {
+        self.starter
+            .programs
+            .as_ref()
+            .is_none_or(|held| held.is_ok() && *held == Programs::installed())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) fn configure(
+        &self,
+        agent: PrincipalId,
+        name: Option<&str>,
+        config: &mut crate::config::AgentConfig,
+    ) -> std::result::Result<bool, String> {
+        let Some(programs) = &self.starter.programs else {
+            return Ok(false);
+        };
+        let programs = programs.as_ref().map_err(Clone::clone)?;
+        let Some(program) = programs.of(agent, name) else {
+            return Ok(false);
+        };
+        if !program.confined
+            || !config.confined
+            || !program.pass_environment.is_empty()
+            || !config.pass_environment.is_empty()
+            || config.terminal.is_some()
+            || config.file_drop.is_some()
+            || config.workspace.is_some()
+            || !Path::new(program.command.program()).is_absolute()
+        {
+            return Err("an administrator-listed agent needs an absolute command, confinement and only the listed workspace; no terminal, file drop or inherited variables".into());
+        }
+        Service::Endpoint.check_agent_workspace(&program.workspace)
+            .map_err(|_| "the administrator must give this agent a separate private workspace owned by the endpoint service".to_owned())?;
+        config.command = Some(program.command.clone());
+        config.workspace = Some(program.workspace.clone());
+        Ok(true)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(super) async fn check_absent(
+        &self,
+        principal: PrincipalId,
+        name: Option<String>,
+    ) -> std::result::Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if self.is_connected() {
+            let answer = self.ask(&Ask::CheckAbsent(principal, name)).await;
+            let collision = !matches!(answer, Ok(Answer::Done));
+            let before = self.conflict.swap(collision, Ordering::AcqRel);
+            if before != collision {
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Agent,
+                    "the operator list blocks the installed agent",
+                    from = before,
+                    to = collision,
+                    principal
+                );
+            }
+            if let Ok(Answer::Refused(reason)) = answer {
+                return Err(reason);
+            }
+        }
+        if self.conflict.load(Ordering::Acquire) {
+            return Err("check the operator's agents.toml and reconnect the starter".into());
+        }
+        Ok(())
+    }
+
     /// Why nothing starts the agent while no starter is connected.
     pub(super) fn absent(&self) -> &'static str {
         #[cfg(target_os = "linux")]
@@ -392,7 +507,7 @@ impl Reach {
 // ---- The operator's end -----------------------------------------------------------------------
 
 /// What the operator starts for one agent, in `agents.toml`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Program {
     command: ActivationCommand,
@@ -406,7 +521,7 @@ struct Program {
 }
 
 /// The whole file: the installation's own agent, and the others by name or principal.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Programs {
     agent: Option<Program>,
@@ -414,23 +529,40 @@ struct Programs {
     agents: BTreeMap<String, Program>,
 }
 impl Programs {
+    fn read(path: &Path) -> std::result::Result<Option<Self>, String> {
+        let shown = path.display();
+        crate::operator_files::read(path)
+            .map_err(|error| format!("{shown} cannot be read: {error}"))?
+            .map(|bytes| Self::parse(&bytes).map_err(|error| format!("{shown}: {error}")))
+            .transpose()
+    }
     fn load(path: &Path) -> std::result::Result<Self, String> {
         let shown = path.display();
-        let bytes = crate::operator_files::read(path)
-            .map_err(|error| format!("{shown} cannot be read: {error}"))?
-            .ok_or_else(|| format!("{shown} does not exist; it says what a wake starts"))?;
-        std::str::from_utf8(&bytes)
+        Self::read(path)?
+            .ok_or_else(|| format!("{shown} does not exist; it says what a wake starts"))
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn installed() -> std::result::Result<Self, String> {
+        Service::Endpoint
+            .agent_programs()
+            .map_err(|_| {
+                "agents-endpoint.toml must be a readable file controlled by root alone".to_owned()
+            })?
+            .map(|bytes| Self::parse(&bytes).map_err(|_| "invalid agents-endpoint.toml".to_owned()))
+            .unwrap_or_else(|| Ok(Self::default()))
+    }
+    fn parse(bytes: &[u8]) -> std::result::Result<Self, String> {
+        std::str::from_utf8(bytes)
             .map_err(|error| error.to_string())
             .and_then(|text| toml::from_str(text).map_err(|error| error.message().to_owned()))
-            .map_err(|error| format!("{shown}: {error}"))
     }
-    fn of(mut self, agent: PrincipalId, name: Option<&str>) -> Option<Program> {
+    fn of(&self, agent: PrincipalId, name: Option<&str>) -> Option<&Program> {
         match name {
-            None => self.agent,
+            None => self.agent.as_ref(),
             Some(name) => self
                 .agents
-                .remove(&agent.to_string())
-                .or_else(|| self.agents.remove(name)),
+                .get(&agent.to_string())
+                .or_else(|| self.agents.get(name)),
         }
     }
 }
@@ -497,6 +629,7 @@ impl Place {
     fn start(&self, order: Order) -> std::result::Result<Run, String> {
         let program = Programs::load(&self.programs)?
             .of(order.agent, order.name.as_deref())
+            .cloned()
             .ok_or_else(|| {
                 let table = match order.name.as_deref() {
                     None => "[agent]".to_owned(),
@@ -582,6 +715,15 @@ impl Runs<'_> {
     fn answer(&mut self, ask: Ask) -> Answer {
         match ask {
             Ask::Pulse => Answer::Done,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            Ask::CheckAbsent(agent, name) => {
+                match Programs::read(&self.place.programs) {
+                    Ok(Some(programs)) if programs.of(agent, name.as_deref()).is_some() =>
+                        Answer::Refused("listed in both agents-endpoint.toml and the operator's agents.toml; remove one entry".into()),
+                    Ok(_) => Answer::Done,
+                    Err(_) => Answer::Refused("cannot check the operator's agents.toml".into()),
+                }
+            }
             Ask::Start(order) => {
                 let id = order.run;
                 if !self.end_agent() {
@@ -603,14 +745,18 @@ impl Runs<'_> {
             }
             Ask::State(id) => {
                 // While its keeper lives, also one that has not taken its lock yet, it has the run.
-                let found = match self.held.get_mut(&id).map(Run::poll) {
-                    Some(Ok(state)) => Ok(Found {
-                        state,
-                        recorded: true,
-                    }),
-                    Some(Err(error)) => Err(super::domain(error)),
-                    None => Found::of(&self.place.record(id), None),
-                };
+                let found =
+                    match self.held.get_mut(&id).map(Run::poll) {
+                        Some(Ok(state)) => Ok(Found {
+                            state,
+                            recorded: true,
+                            confined: self.held.get(&id).and_then(Run::class).is_some_and(
+                                |class| class.enforcement == rtk_types::EnforcementClass::X2,
+                            ),
+                        }),
+                        Some(Err(error)) => Err(super::domain(error)),
+                        None => Found::of(&self.place.record(id), None),
+                    };
                 match found {
                     Ok(found) => {
                         if found.state != Recovered::Ending {

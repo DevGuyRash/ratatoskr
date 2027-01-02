@@ -1184,7 +1184,13 @@ impl BridgeStore {
                     key,
                     valid_until,
                 };
-                crate::identity::confirm(&proposal, Some(&signature), &enrolled, link.linked_at)?;
+                crate::identity::confirm(
+                    self,
+                    &proposal,
+                    Some(&signature),
+                    &enrolled,
+                    link.linked_at,
+                )?;
                 if let Some(pin) = endpoint.pair_service(space).await.map_err(mapped)?
                     && pin.enrollment != Some((link.device, key))
                 {

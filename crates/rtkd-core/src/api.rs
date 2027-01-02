@@ -211,7 +211,8 @@ impl AgentState {
 pub(crate) struct RunBinding {
     pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
     pub state_dir: PathBuf,
-    pub class: rtk_adapters::activation::RunClass,
+    /// An early API call waits for the keeper's observation, without holding the directory lock.
+    pub class: watch::Receiver<Option<rtk_adapters::activation::RunClass>>,
 }
 
 /// The most agents one installation holds.
@@ -533,15 +534,6 @@ impl AgentDirectory {
         let token = mint_agent_token(tokens, &mut rand_core::OsRng)?;
         self.0.lock().await.runs.insert(token.id(), binding);
         Ok(token)
-    }
-    pub(crate) async fn classify_run(
-        &self,
-        token: TokenId,
-        class: rtk_adapters::activation::RunClass,
-    ) {
-        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
-            binding.class = class;
-        }
     }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
         // A request already dispatched must never see a live token without its run binding.
@@ -1869,6 +1861,8 @@ impl Asking {
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
     local: PeerListener,
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    keeper: Option<PeerListener>,
     #[cfg(unix)]
     socket: PathBuf,
     #[cfg(unix)]
@@ -1922,7 +1916,21 @@ impl<E: ApiExecutor> LocalApi<E> {
             .chain(person)
             .collect();
         let local = PeerListener::bind_for(socket, &admitted).await?;
-        Self::serving(local, socket, operator, person, tokens, executor, loopback).await
+        let api =
+            Self::serving(local, socket, operator, person, tokens, executor, loopback).await?;
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let endpoint = crate::service::Service::Endpoint;
+            if socket == endpoint.api_socket() && matches!(endpoint.agent_programs(), Ok(Some(_))) {
+                let mut api = api;
+                api.keeper = Some(
+                    PeerListener::bind(endpoint.keeper_socket(), rtk_ipc::current_user_id())
+                        .await?,
+                );
+                return Ok(api);
+            }
+        }
+        Ok(api)
     }
     async fn serving(
         local: PeerListener,
@@ -1951,6 +1959,8 @@ impl<E: ApiExecutor> LocalApi<E> {
                 .delegates()
                 .and_then(|delegates| delegates.serve(&socket)),
             local,
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            keeper: None,
             #[cfg(unix)]
             socket,
             #[cfg(unix)]
@@ -1999,7 +2009,16 @@ impl<E: ApiExecutor> LocalApi<E> {
                 Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
                     doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
-                accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async {
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    if let Some(keeper) = &self.keeper {
+                        return tokio::select! {
+                            client = self.local.accept() => client,
+                            agent = keeper.accept() => agent,
+                        };
+                    }
+                    self.local.accept().await
+                }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, peer)) => {
                             let mut state = Connection::new(self.shared.clone(), None);
@@ -2037,6 +2056,10 @@ impl<E> Drop for LocalApi<E> {
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
             let _ = std::fs::remove_file(&self.socket);
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if self.keeper.is_some() {
+                let _ = std::fs::remove_file(crate::service::Service::Endpoint.keeper_socket());
+            }
         }
     }
 }

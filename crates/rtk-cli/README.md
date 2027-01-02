@@ -163,7 +163,9 @@ An agent that needs its provider's network, such as `claude -p` or `codex exec`,
 
 ### On a Linux system install
 
-The installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
+For an agent managed by the administrator, follow [the installed launcher setup](../../docs/operations.md#start-an-agent-under-the-installed-launcher). Leave that agent out of your session list.
+
+For a session agent, the installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
 
 1. Edit the complete `toml` string from `rtk --service endpoint config get`. Add the table below without `command` or `workspace`. Save just `{"toml":"…"}` with the complete updated string in `config.json`. Run `rtk --service endpoint config set --args @config.json` and have an administrator restart the service with `systemctl restart rtkd-run`.
 
@@ -185,7 +187,7 @@ The installed service runs under an account of its own and starts nothing in you
 
 3. `systemctl --user enable --now rtkd-starter`. On macOS and Windows the installer has done this.
 
-The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
+A `command` in the service’s own configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
 
 Hooks and file drop work with both kinds of install. For file drop choose a protected parent directory the daemon can write to. It mirrors up to 256 eligible messages at once, skips limited views and removes acknowledged or burned entries. Check the inbox for the rest.
 

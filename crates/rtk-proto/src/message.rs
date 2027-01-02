@@ -446,7 +446,21 @@ impl WakeCleared {
 
     /// Whether it starts `agent`: it names the agent, at a level that starts model work.
     pub fn starts(&self, agent: PrincipalId) -> bool {
-        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent) && self.targets.contains(&agent)
+        Self::starts_from(self.level, &self.targets, agent)
+    }
+
+    /// The message's wake targets, for replay without the message (§15.4).
+    pub fn targets(&self) -> &std::collections::BTreeSet<PrincipalId> {
+        &self.targets
+    }
+
+    /// The dispatch rule on recorded facts. This never mints a cleared wake.
+    pub fn starts_from(
+        level: WakeLevel,
+        targets: &std::collections::BTreeSet<PrincipalId>,
+        agent: PrincipalId,
+    ) -> bool {
+        matches!(level, WakeLevel::Normal | WakeLevel::Urgent) && targets.contains(&agent)
     }
 }
 

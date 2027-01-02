@@ -111,7 +111,7 @@ pub fn authorize_egress(a: &EgressAuthorization) -> AuthorizationDecision {
     )
 }
 /// G1–G4 decide content eligibility; G5–G6 are `prepare` → durable `journal_result` → `start`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BridgeAuthorization {
     pub attachment: core::result::Result<(), Outcome>,
     pub approval: core::result::Result<(), Outcome>,
@@ -125,7 +125,7 @@ pub struct BridgeAuthorization {
     pub network: core::result::Result<(), Outcome>,
     pub relay_header_protection: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeRoute {
     Content,
     NotBridged(Outcome),
@@ -158,7 +158,7 @@ pub fn bridge_route(a: &BridgeAuthorization, relay_sealed: bool) -> BridgeRoute 
     }
     BridgeRoute::Content
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NotifyAuthorization {
     pub registration: core::result::Result<(), Outcome>,
     pub space_policy: core::result::Result<(), Outcome>,

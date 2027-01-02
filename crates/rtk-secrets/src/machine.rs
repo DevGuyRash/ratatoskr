@@ -159,7 +159,7 @@ pub struct UseContext<'a> {
     pub release: ReleaseId,
     pub gate_minted_lifetime: DurationMs,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum CredentialAction {
     UseAtGate,
     MintExpiring {
@@ -167,7 +167,7 @@ pub enum CredentialAction {
         high_value: bool,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AdmittedUse {
     pub(crate) handle: SecretHandleId,
     pub(crate) lineage: rtk_types::LineageId,
@@ -1214,7 +1214,7 @@ impl UseState {
         })
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LeakTransfer {
     /// The lineage the relaying custodian registered the value under. The policy only proposes one:
     /// a value it held before stays in the lineage it has (CI-3′).
@@ -1240,6 +1240,7 @@ pub struct RelayContext<'a> {
     pub revocation_as_of: Timestamp,
     pub path: RecipientPath,
 }
+#[derive(Serialize)]
 pub struct RelayDecision {
     pub policy: UsePolicy,
     pub transferred: u64,

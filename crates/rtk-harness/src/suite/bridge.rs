@@ -67,7 +67,33 @@ pub(super) async fn run(
     pool: Arc<rtk_crypto::ComputePool>,
     source: super::retention::NoticeSource,
 ) -> Result<(), Error> {
-    let store = BridgeStore::new(rtk_store::EndpointStore::in_memory()?, pool.clone());
+    use rtk_bridges::trace::{CROSSING, GATE};
+    let decisions = Arc::new(rtk_env::MemorySink::new());
+    let store = BridgeStore::new(rtk_store::EndpointStore::in_memory()?, pool.clone())
+        .with_trace(decisions.clone());
+    let replay = |expected: &[&str]| -> Result<(), Error> {
+        let mut records = decisions.take();
+        crate::trace::check_runtime_trace(&records, expected)?;
+        for (index, record) in records.iter_mut().enumerate() {
+            if record.input.windows(11).any(|w| w == b"late author") {
+                return Err(Error::Malformed);
+            }
+            record.decision.push(0);
+            if !matches!(
+                crate::trace::check_runtime_trace(
+                    std::slice::from_ref(record),
+                    &expected[index..=index]
+                ),
+                Err(Error::Trace {
+                    kind: crate::TraceFailure::Decision,
+                    ..
+                })
+            ) {
+                return Err(Error::Malformed);
+            }
+        }
+        Ok(())
+    };
     let id = RegistrationId::from_bytes([11; 16]);
     let mut milestones = Milestones::default();
     // Ingest/mirror milestones wait for the first wave's whole notify stream (PRD §25 E3).
@@ -133,6 +159,7 @@ pub(super) async fn run(
         now,
     )
     .await?;
+    replay(&[GATE, GATE])?;
     let observations = Arc::new(rtk_env::MemorySink::new());
     let observed = mirror.clone().with_trace(observations.clone());
     let before = observed.is_live(now).await;
@@ -187,6 +214,7 @@ pub(super) async fn run(
         now,
         rtk_types::defaults::CONSENT_FRESHNESS,
     )?;
+    replay(&[GATE, CROSSING])?;
     let decode = |delivery: &Delivery| {
         Request::decode(&delivery.bound_request(&mirror, "team")?.body)
             .map_err(|_| Error::Malformed)
@@ -222,6 +250,14 @@ pub(super) async fn run(
         .entry("H-LNK-9")
         .or_default()
         .push(check(crate::coverage::DIRECT_NOTIFY, notified));
+    replay(&[
+        GATE,
+        GATE,
+        GATE,
+        "runtime.bridge.live",
+        "runtime.bridge.live",
+        GATE,
+    ])?;
     store
         .remember_post(
             Platform::Slack,
@@ -287,10 +323,38 @@ pub(super) async fn run(
         now,
     )
     .await?;
+    replay(&[GATE; 4])?;
     let linked = ids
         .linked(&incoming.account)
         .await?
         .ok_or(Error::Malformed)?;
+    // H-RPL-6. An unlinked sender tries a real linked account and an
+    // unknown token. The link alone grants no visibility to this sender.
+    let probe = br#"{"team_id":"team","event_id":"probe","event":{"user":"visitor","channel":"channel","ts":"post5","text":"<@human> <@unknown>"}}"#;
+    let assertion = verify(probe, &slack_headers(probe, now)?, now)
+        .await?
+        .message()?;
+    let candidates = ids
+        .slack_mentions(&assertion.account.workspace, &assertion.text)
+        .await?;
+    let resolve = |member, appeared| {
+        let named = candidates
+            .iter()
+            .any(|m| m.target == rtk_proto::MentionTarget::Principal(linked.principal));
+        rtk_wake::resolve_scoped_mention(
+            named && member,
+            &[rtk_types::ThreadId::from_bytes([7; 16])].into(),
+            |_| Ok::<_, Error>(appeared),
+        )
+    };
+    let hidden = resolve(true, false)?;
+    results.entry("H-RPL-6").or_default().push(check(
+        "a bridge-asserted identity probing a linked account sees only members who appeared in scope",
+        assertion.trust == Trust::BridgeAsserted && ids.linked(&assertion.account).await?.is_none()
+            && candidates.len() == 1 && resolve(true, true)? == rtk_wake::MentionResult::Valid
+            && hidden == resolve(false, true)?
+            && hidden.outcome() == Some(Outcome::MentionUnresolved)
+    ));
     // NG-15. A linked account's opt-in cannot authorize a later author.
     let later = now.saturating_add(DurationMs::from_secs(1));
     let late = p(2);
@@ -390,6 +454,7 @@ pub(super) async fn run(
         .await?;
     let delete = Delivery::burn_delete(&mirror, target, later).await?;
     let retry = render(late, &projections, Err(Outcome::PolicyDenied))?;
+    replay(&[GATE, CROSSING, GATE, CROSSING, GATE, CROSSING])?;
     let withheld = format!(
         "{} {}",
         rtk_bridges::outbound::WITHHELD_PLACEHOLDER,
@@ -444,6 +509,7 @@ pub(super) async fn run(
             Outcome::SignatureInvalid,
         ),
     ));
+    replay(&[GATE; 9])?;
     let ingest = Ingest {
         store,
         identities: ids,
@@ -474,6 +540,8 @@ pub(super) async fn run(
         refused(first, Outcome::NotFound)
             && refused(accept("post3").await?, Outcome::TargetMismatch),
     ));
+    let live = "runtime.bridge.live";
+    replay(&[live, GATE, live, GATE, live, live, GATE])?;
     let restore = results.entry("H-REST-1").or_default();
     let removal = super::recovery::removal(
         restore,

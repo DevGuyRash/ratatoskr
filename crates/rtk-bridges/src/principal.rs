@@ -279,6 +279,7 @@ pub async fn confirm_operation(
         .await
         .map_err(mapped)?;
     confirm(
+        store,
         &found,
         Some(confirmation),
         &EnrolledDevice {

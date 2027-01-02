@@ -76,6 +76,10 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+/// Deciding a traced reading of a principal's journal again (§15.4).
+pub mod identity_trace {
+    pub use crate::identity::trace::{MACHINE, replay};
+}
 mod ingest_hook;
 mod introduction;
 mod journal;

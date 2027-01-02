@@ -1332,10 +1332,15 @@ impl Custodian {
                 {
                     return Err(Error::denied("external key is bound to another use"));
                 }
-                if let Err(error) = record
-                    .state
-                    .check_retry(&verified, &passport, &context, &ledger, now)
-                {
+                #[cfg(feature = "test-support")]
+                let asked = self.asked(|| {
+                    use rtk_secrets::trace::{Input, Step};
+                    Input::of_use(Step::Retry, &state, &verified, &passport, &context, &ledger)
+                });
+                let retry = state.check_retry(&verified, &passport, &context, &ledger, now);
+                #[cfg(feature = "test-support")]
+                self.answered(asked, &retry, &state, Some(&ledger), now)?;
+                if let Err(error) = retry {
                     let signed = txn.record(
                         keys,
                         UseLedgerEntry {
@@ -1437,12 +1442,23 @@ impl Custodian {
             let reserve = internal.filter(|_| {
                 !reserve_only && preflighted.as_ref().and_then(|p| p.internal).is_none()
             });
+            #[cfg(feature = "test-support")]
+            let asked = self.asked(|| {
+                use rtk_secrets::trace::{Input, Step};
+                let step = match reserve {
+                    Some(_) => Step::Reserve,
+                    None => Step::Admit,
+                };
+                Input::of_use(step, &state, &verified, &passport, &context, &ledger)
+            });
             let decision = if reserve.is_some() {
                 state.reserve_internal(&verified, &passport, &context, &mut ledger, now)
             } else {
                 state.admit(&verified, &passport, &context, &mut ledger, now)
-            }
-            .map_err(|error| {
+            };
+            #[cfg(feature = "test-support")]
+            self.answered(asked, &decision, &state, Some(&ledger), now)?;
+            let decision = decision.map_err(|error| {
                 if (error.outcome == outside().outcome
                     || error.reason == "contained request evidence missing")
                     && let Some(planning) = &prepared.plan_error

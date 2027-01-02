@@ -2141,8 +2141,20 @@ async fn slow_ingest_removal(
             control
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
-        let decisions: Vec<bool> = trace
-            .take()
+        let records = trace.take();
+        let addressed: Vec<_> = records
+            .iter()
+            .filter(|row| row.machine == rtk_bridges::trace::GATE)
+            .collect();
+        // Removal stops a serialized retry before it can consider addressing.
+        assert_eq!(addressed.len(), if removed { 1 } else { 2 });
+        for row in addressed {
+            assert_eq!(
+                row.decision,
+                rtk_bridges::trace::replay(row, Default::default()).unwrap()
+            );
+        }
+        let decisions: Vec<bool> = records
             .into_iter()
             .filter(|row| row.machine == "runtime.bridge.live")
             .map(|row| rtk_codec::from_slice(&row.decision).unwrap())

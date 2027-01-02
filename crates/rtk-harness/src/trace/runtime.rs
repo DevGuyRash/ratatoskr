@@ -77,12 +77,28 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 .after_withdrawal(withdrawn, own),
             )?);
         }
+        rtk_bridges::trace::GATE
+        | rtk_bridges::trace::CROSSING
+        | rtk_bridges::trace::CHOICE
+        | rtk_bridges::trace::START => {
+            return Ok(rtk_bridges::trace::replay(record, LIMITS)?);
+        }
         "runtime.bridge.live" => {
             let (removed, persisted, same, expires): (bool, bool, bool, rtk_types::Timestamp) =
                 rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
             return Ok(rtk_codec::to_vec(&rtk_bridges::registration::live(
                 removed, persisted, same, expires, at,
             ))?);
+        }
+        rtk_adapters::activation::WakeBatch::MACHINE => {
+            let input: rtk_adapters::activation::WakeBatch =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&input.decide())?);
+        }
+        rtk_adapters::pty::Injection::MACHINE => {
+            let input: rtk_adapters::pty::Injection =
+                rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
+            return Ok(rtk_codec::to_vec(&input.decide(at))?);
         }
         "runtime.activation" => {
             let input: rtk_adapters::activation::RecoveryInput =
@@ -102,9 +118,19 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
                 &result.as_ref().map_err(rtk_types::HasOutcome::outcome),
             )?);
         }
+        rtk_sdk::controller_trace::MACHINE => {
+            return rtk_sdk::controller_trace::replay(bytes, LIMITS, at)
+                .map_err(|_| Error::Malformed);
+        }
+        rtk_broker::identity_trace::MACHINE => {
+            return Ok(rtk_broker::identity_trace::replay(bytes, LIMITS, at)?);
+        }
         rtk_custodian::spend_register::MACHINE => {
             return rtk_custodian::spend_register::replay(bytes, LIMITS)
                 .map_err(|_| Error::Malformed);
+        }
+        rtk_secrets::trace::MACHINE => {
+            return Ok(rtk_secrets::trace::replay(bytes, LIMITS, at)?);
         }
         "runtime.burn" => {
             use rtk_retention::policy::{Envelope, TriggerFacts};

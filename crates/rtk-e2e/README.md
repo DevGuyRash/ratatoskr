@@ -100,6 +100,8 @@ Run `cargo test --locked -p rtk-e2e --test canonical sqlite_pb3 -- --exact --noc
 
 A case checks that the destination acted once or that its repeat was reported, that both computers used one external key, that A's and B's slices and the uses made add up to the original four, that the use gave back the adapter's one field although the destination sent the credential back beside it, that the value is in neither endpoint's memory nor any state, journal, log or answer, and that `rtk explain` names A's attempt and the outcome. Memory is read as W8's scan reads it, for the two endpoints and not for their custodians.
 
+The additional cases `sqlite_pb3_two_histories` and `postgres_pb3_two_histories` split a stopped server into two copies with the same signing key. The device that sees both histories must stop the affected space. The test checks the two `server_records` returned by `rtk space recovery` against the server key. The companion `across_brokers` tests `a_partners_server_tells_two_histories_sqlite` and `a_partners_server_tells_two_histories_postgres` check what a member on a partner server sees and whether an unrelated space remains usable. These cases are written and have not run.
+
 Each case writes `target/canonical-<case>.json` with every step it has to show. A step it never reached stays "not run". The build proof is made by the example release desk for the binary under test, so the class shows how the parts behave when a build is proven, not that this one is. One host runs everything.
 
 CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.

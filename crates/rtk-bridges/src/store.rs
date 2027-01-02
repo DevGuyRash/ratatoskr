@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct BridgeStore {
+    pub(crate) trace: Option<Arc<dyn rtk_env::TraceSink>>,
     db: EndpointStore,
     pool: Arc<ComputePool>,
     gates: Arc<
@@ -26,10 +27,22 @@ pub struct BridgeStore {
 impl BridgeStore {
     pub fn new(db: EndpointStore, pool: Arc<ComputePool>) -> Self {
         Self {
+            trace: None,
             db,
             pool,
             gates: Arc::default(),
             ingests: Arc::default(),
+        }
+    }
+    /// Record decisions by users of this store handle and its clones (§15.4).
+    pub fn with_trace(mut self, sink: Arc<dyn rtk_env::TraceSink>) -> Self {
+        self.trace = Some(sink);
+        self
+    }
+    pub fn for_endpoint(self, endpoint: &rtk_sdk::Endpoint) -> Self {
+        match endpoint.decision_trace() {
+            Some(sink) => self.with_trace(sink.clone()),
+            None => self,
         }
     }
     /// Attachments this bridge holds, adopted and not yet detached.

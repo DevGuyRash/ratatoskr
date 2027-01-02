@@ -19,8 +19,8 @@ pub struct PassportBook {
     used: BTreeSet<([u8; 32], [u8; 32])>,
 }
 pub struct VerifiedPassport<'a> {
-    request: &'a UseRequest,
-    caller: PrincipalId,
+    pub(crate) request: &'a UseRequest,
+    pub(crate) caller: PrincipalId,
 }
 impl VerifiedPassport<'_> {
     pub fn request(&self) -> &UseRequest {

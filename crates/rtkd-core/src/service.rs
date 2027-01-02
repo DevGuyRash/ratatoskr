@@ -326,6 +326,50 @@ impl Service {
         Self::all()
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
+    /// For a keeper under the service account. Separate from the operator socket.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn keeper_socket(self) -> PathBuf {
+        self.api_socket()
+            .with_file_name("private")
+            .join("keeper.sock")
+    }
+
+    /// The administrator's activation list, independent of the operator's session.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn agent_programs(self) -> Result<Option<Vec<u8>>> {
+        installation::record_file(&self.configured("agents", "toml"))
+    }
+
+    /// Only a dedicated workspace below directories the administrator controls.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn check_agent_workspace(self, directory: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        crate::config::check_agent_directory(directory)?;
+        installation::check_path(
+            directory
+                .parent()
+                .ok_or_else(|| Error::denied("agent workspace"))?,
+        )?;
+        let metadata = std::fs::symlink_metadata(directory)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rtk_ipc::current_user_id()
+            || metadata.mode() & 0o077 != 0
+            || [
+                self.state(),
+                self.api_socket().with_file_name(""),
+                PathBuf::from(CONFIGURATION),
+                PathBuf::from(PREFIX),
+            ]
+            .iter()
+            .any(|private| crate::agent::overlaps(directory, private))
+        {
+            return Err(Error::denied(
+                "a separate private workspace owned by the endpoint service is required",
+            ));
+        }
+        Ok(())
+    }
+
     /// Its operator-provisioned files in [`CONFIGURATION`].
     #[cfg(not(windows))]
     pub fn configured(self, kind: &str, extension: &str) -> PathBuf {

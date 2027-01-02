@@ -693,7 +693,7 @@ impl DaemonConfig {
         &self.0.credentials
     }
     /// Refuse a tier D agent without a command, where this daemon starts its agents itself. On a
-    /// system install the command is in the operator's own file ([`crate::agent::starter`]).
+    /// system install it comes from the administrator or the session ([`crate::agent::starter`]).
     pub fn require_commands(&self) -> Result<()> {
         if self
             .0
