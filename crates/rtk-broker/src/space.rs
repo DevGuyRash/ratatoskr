@@ -4260,7 +4260,15 @@ where
                 rtk_proto::SendAudit::GrantIssued => Kind::Control,
                 rtk_proto::SendAudit::Declassified => Kind::External,
             };
-            if header.kind != expected || header.claimed_state_change.is_some() {
+            // A copy that ends with its original says so in its header (§8.5).
+            let claims_more = match (action, &header.claimed_state_change) {
+                (_, None)
+                | (rtk_proto::SendAudit::Declassified, Some(StateChange::FollowBurn { .. })) => {
+                    false
+                }
+                _ => true,
+            };
+            if header.kind != expected || claims_more {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             let target = MessageRef {
