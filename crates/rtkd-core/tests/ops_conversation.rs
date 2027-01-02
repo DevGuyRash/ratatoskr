@@ -799,6 +799,35 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         outcome(p.alice.call::<ops::MessageSend>(&wake).await),
         Outcome::NotAdmitted
     );
+    // A preview can't know of hours Bob keeps to himself, and says so (§21.5). Once he shows that he
+    // has some now, it no longer promises the wake: what still gets through them stays with him.
+    let hidden = "quiet hours that recipients do not show";
+    let previewed = async || {
+        let action = PreflightAction::Send(MessageSendRequest {
+            wake: WakeLevel::Normal,
+            wake_targets: vec![bob],
+            ..p.message(p.main, "would this wake you?")
+        });
+        let preview = completed(
+            p.alice
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action,
+                    cached_only: true,
+                })
+                .await,
+        );
+        assert!(preview.unknown.iter().any(|item| item == hidden));
+        let row = preview.recipients.iter().find(|row| row.principal == bob);
+        let wake = row.unwrap().wake;
+        let said = format!("wake of {bob}, who shows quiet hours now");
+        (wake, preview.unknown.contains(&said))
+    };
+    let asleep = p.fixture.members[1].endpoint();
+    asleep.publish_contact_consent(p.space).await.unwrap();
+    eventually(async || (previewed().await == (Some(WakeLevel::Normal), false)).then_some(()))
+        .await;
+    asleep.declare_availability(true, true, None).await.unwrap();
+    eventually(async || (previewed().await == (None, true)).then_some(())).await;
     completed(p.bob.call::<ops::QuietHoursSet>(&request(None)).await);
     let woken = explained("awake?").await;
     assert_eq!((woken.granted, woken.outcome), (WakeLevel::Normal, None));
