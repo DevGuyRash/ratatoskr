@@ -211,7 +211,7 @@ impl SecondDevice {
         let answer = if rtkd_core::second_device::invitation(input)
             .unwrap()
             .statement
-            .installed
+            .paper
         {
             let mut client = recovery_client::Client::start(self.command(
                 rtkd,

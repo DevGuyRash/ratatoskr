@@ -17,6 +17,8 @@ pub mod api;
 #[cfg(any(unix, windows))]
 pub mod appeal;
 #[cfg(any(unix, windows))]
+mod authority_backup;
+#[cfg(any(unix, windows))]
 pub(crate) mod bound_use;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 mod bridge_callback;

@@ -508,6 +508,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 .is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
                 || context.agents.disclosure_retirement_overdue().await,
             running,
+            chip_unused: rtk_crypto::FileKeyStore::chip_unused(
+                &context.state_dir.join("endpoint/keys.rce"),
+            )
+            .map_err(domain)?,
             secrets_unavailable,
             server_restricted: match &context.endpoint {
                 Some(runtime) => runtime

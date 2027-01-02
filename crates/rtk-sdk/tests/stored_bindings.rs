@@ -302,6 +302,102 @@ async fn different_roles_of_the_same_key_keep_independent_kt_status() {
     assert_eq!(roles(&next).len(), 2);
 }
 
+/// §4.11, §7.9: an external recovery key only signs, so its person has a backup code that the key
+/// granted. The code goes on when the grant of the role ended by itself and not when it was revoked.
+#[tokio::test]
+async fn an_external_recovery_key_grants_a_backup_code() {
+    use rtk_identity::{BACKUP_CODE_GRANT, RecoveryCode};
+    use rtk_sdk::BackupRecipient;
+    use rtk_types::{HasOutcome, Outcome};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 9403, PrincipalKind::Human).await;
+    let (a, b, e) = (key(1), key(2), key(3));
+    let controllers = set(&[&a, &b], &[]);
+    let start = pki.now();
+    let expiry = start.saturating_add(DurationMs::from_days(2));
+    let at = JournalPoint {
+        at: start,
+        position: 10,
+    };
+    let statement = ControllerStatement {
+        principal: member.principal,
+        signed_at: start,
+        body: ControllerStatementBody::RoleBinding(RoleBinding {
+            role: BindingRole::RecoverySigner,
+            key: material(&e),
+            validity_start: start,
+            expiry,
+            status_sources: vec![],
+        }),
+    };
+    let attested = IdentityAttestation::sign_ed25519(
+        member.principal,
+        material(&e),
+        start,
+        expiry,
+        &a,
+        &e,
+        None,
+    );
+    let role = StoredBinding {
+        authorization: SignedControllerStatement::sign_ed25519(statement, &[&a, &b]).unwrap(),
+        evidence: attested.unwrap().evidence(None, None),
+        set: controllers,
+        installed_at: start,
+        kt_head_at: start,
+        renewals: vec![],
+        revocations: vec![],
+        authorized: Some(at),
+    };
+    let granted = |by: &SigningKey, seed| {
+        let code = RecoveryCode::generate(&mut SeededRng::from_u64(seed));
+        let grant = code.backup_code_grant(member.principal, pki.now());
+        let signature = by.sign(BACKUP_CODE_GRANT, &grant).unwrap();
+        code.bind_backup_code(
+            member.principal,
+            pki.now(),
+            Some(ControllerSignature::Ed25519(signature)),
+        )
+        .unwrap()
+    };
+    let sdk = &member.endpoint;
+    let named = granted(&e, 61);
+    let refused = sdk.bind_backup_key(named.clone(), false).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    assert_eq!(read(&member, &[&role]).await.len(), 1);
+    let forged = sdk.bind_backup_key(granted(&a, 62), false).await;
+    assert_eq!(forged.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    // An installed service takes it too.
+    sdk.bind_backup_key(named.clone(), false).await.unwrap();
+    let own = BackupRecipient::Own(named.statement.key);
+    assert_eq!(sdk.backup_recipient().await.unwrap(), own);
+
+    let mut revoked = role.clone();
+    revoke(
+        &mut revoked,
+        None,
+        JournalPoint {
+            at: start,
+            position: 11,
+        },
+    );
+    assert_eq!(read(&member, &[&revoked]).await.len(), 1);
+    assert_eq!(
+        sdk.backup_recipient().await.unwrap(),
+        BackupRecipient::Unknown
+    );
+
+    read(&member, &[&role]).await;
+    clock.advance(DurationMs::from_days(3));
+    sdk.apply_feeds(pki.feeds(12)).await.unwrap();
+    assert_eq!(sdk.backup_recipient().await.unwrap(), own);
+    let late = sdk.bind_backup_key(granted(&e, 63), false).await;
+    assert_eq!(late.unwrap_err().outcome(), Outcome::SignatureInvalid);
+}
+
 #[tokio::test]
 async fn an_unappliable_revocation_refuses_the_stored_record() {
     let member = Member::enroll(&system_pki(), 9401, PrincipalKind::Human).await;

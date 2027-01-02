@@ -80,6 +80,10 @@ pub struct BackupControl {
     pub expiry: Timestamp,
     /// None reads the slot. A removal names the exact generation being retired.
     pub remove: Option<u64>,
+    /// Asks for the sealed backup itself and not for its status. It opens with a passphrase or with
+    /// its person's code, and whoever has it cannot test guesses without this server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
 }
 impl Statement for BackupControl {
     fn statement_class(&self) -> StatementClass {
@@ -276,8 +280,24 @@ mod server {
                 .await?
                 .unwrap_or_default())
         }
+        /// The sealed backup, for a device of its principal that has no passphrase (§4.11).
+        pub async fn sealed_backup(&self, request: Signed<BackupControl>) -> Result<Vec<u8>> {
+            let r = &request.statement;
+            if !r.read || r.remove.is_some() {
+                return Err(Error::Refused(Outcome::Malformed));
+            }
+            self.registration_device(&request, r.principal, r.device, r.expiry)
+                .await?;
+            self.stored_record(r.principal, OpaquePurpose::BackupRetrieval)
+                .await?
+                .and_then(|stored| stored.encrypted_backup)
+                .ok_or_else(missing)
+        }
         pub async fn control_backup(&self, request: Signed<BackupControl>) -> Result<BackupStatus> {
             let r = &request.statement;
+            if r.read {
+                return Err(Error::Refused(Outcome::Malformed));
+            }
             let tx = self.begin_write().await?;
             self.registration_device(&request, r.principal, r.device, r.expiry)
                 .await?;

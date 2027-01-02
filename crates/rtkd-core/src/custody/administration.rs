@@ -41,6 +41,9 @@ struct Pin {
     original: VerifyingKey,
     signer: VerifyingKey,
     key: X25519Public,
+    /// Set where the key is that of a backup code, which the signer can replace by a newer one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_at: Option<rtk_types::Timestamp>,
 }
 
 /// The file [`Pin`] is kept in.
@@ -91,6 +94,7 @@ impl Administered {
             original: signer,
             signer,
             key: statement.key,
+            made_at: statement.made_at,
         })
     }
 
@@ -98,7 +102,17 @@ impl Administered {
         &self,
         key: X25519Public,
         rotations: &[Signed<RecoveryKeyRotation>],
+        named: Option<&Signed<BackupKeyBinding>>,
     ) -> bool {
+        let given = crate::service::backup_key(self.service).ok().flatten();
+        // The administrator vouched for this code. It is the way for one that an external recovery
+        // key granted, which nothing here can check.
+        if given
+            .as_ref()
+            .is_some_and(|given| given.statement.made_at.is_some() && given.statement.key == key)
+        {
+            return true;
+        }
         let _guard = self
             .updating
             .lock()
@@ -107,7 +121,7 @@ impl Administered {
             Ok(Some(pin)) => pin,
             // Explicit provisioning for installations without a compared device.
             Ok(None) => {
-                return matches!(crate::service::backup_key(self.service), Ok(Some(given)) if given.statement.key == key);
+                return given.is_some_and(|given| given.statement.key == key);
             }
             Err(_) => return false,
         };
@@ -132,8 +146,20 @@ impl Administered {
             }
             pin.signer = change.new_key;
             pin.key = binding.statement.key;
+            pin.made_at = binding.statement.made_at;
         }
-        pin.key == key && (start + 1 == rotations.len() || self.save(&pin).is_ok())
+        let mut moved = start + 1 < rotations.len();
+        if let Some(named) = named
+            && named.statement.code.is_none()
+            && named.statement.principal == pin.principal
+            && named.statement.made_at > pin.made_at
+            && named.verify(&pin.signer).is_ok()
+        {
+            pin.key = named.statement.key;
+            pin.made_at = named.statement.made_at;
+            moved = true;
+        }
+        pin.key == key && (!moved || self.save(&pin).is_ok())
     }
 }
 
@@ -263,5 +289,71 @@ pub(crate) async fn restore_installed(
             Err(Error::refused(outcome, why))
         }
         _ => Err(Error::malformed("custody restore response")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_identity::RecoveryCode;
+    use rtk_types::Timestamp;
+
+    /// §7.9, §4.11: after the administrator compared the signer once, the custodian follows that
+    /// signer to a backup code it names, and never back to an older one. It does not take the word of
+    /// a code for itself.
+    #[test]
+    fn the_compared_signer_names_a_backup_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let administered = Administered {
+            service: Service::Endpoint,
+            kept: super::super::room::Kept::open(directory.path()).unwrap(),
+            updating: Mutex::new(()),
+        };
+        let principal = PrincipalId::from_bytes([3; 16]);
+        let [signer, one, two] = [(); 3].map(|()| RecoveryCode::generate(&mut rtk_crypto::OsRng));
+        let key = |code: &RecoveryCode| code.backup_key().public_key();
+        let named = |code: &RecoveryCode, at| {
+            let statement = BackupKeyBinding {
+                principal,
+                key: key(code),
+                made_at: Some(Timestamp::from_millis(at)),
+                code: None,
+            };
+            Signed {
+                signature: signer.sign(&statement).unwrap(),
+                statement,
+            }
+        };
+        let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
+            principal,
+            new_key: signer.verifying_key(),
+            backup_key: None,
+            old_key: None,
+            rotated_at: Timestamp::from_millis(1),
+        };
+        let rotations = [Signed {
+            signature: signer.sign(&rotation).unwrap(),
+            statement: rotation,
+        }];
+        let first = named(&one, 10);
+        administered
+            .compare(signer.verifying_key(), first.clone())
+            .unwrap();
+        let seals = |code: &RecoveryCode, named: Option<&_>| {
+            administered.seals_to(key(code), &rotations, named)
+        };
+        assert!(seals(&one, None));
+        assert!(!seals(&two, None));
+
+        let own = two
+            .bind_backup_code(principal, Timestamp::from_millis(20), None)
+            .unwrap();
+        assert!(!seals(&two, Some(&own)));
+        let newer = named(&two, 20);
+        assert!(seals(&two, Some(&newer)));
+        assert!(!seals(&one, Some(&first)), "an older word does not return");
+        assert!(seals(&two, None), "it is kept");
     }
 }

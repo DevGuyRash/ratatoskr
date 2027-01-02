@@ -519,15 +519,16 @@ pub struct SecretForwardResult {
 
 /// Back up this daemon's custodian keys and the secrets it holds (§7.9 "Endpoint backups",
 /// §7.11 "Backups"): only on the user's opt-in with the custodian's exact declaration, and only
-/// sealed for the user's recovery code. No secret with a partitioned budget slice is included.
+/// sealed for the user's recovery code or backup code. No secret with a partitioned budget slice is included.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretBackupRequest {
-    /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
-    /// Only needed if the device has no signed binding from admission or a code change.
+    /// What backups are sealed to: the word of the recovery code (`rtkd recovery backup-key`) or of a
+    /// backup code of its own (`rtkd recovery backup-code`). Needed once where the device has no
+    /// signed binding from admission or a code change. Without any no backup is made.
     #[serde(default)]
     #[schemars(
-        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
+        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force or a live external recovery key. A user installation also takes a backup code that signs for itself."
     )]
     pub recovery_key: Option<Rce<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
     /// The opt-in declaration, word for word.

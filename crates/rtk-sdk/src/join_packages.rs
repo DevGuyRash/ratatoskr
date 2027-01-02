@@ -1,9 +1,9 @@
 //! KeyPackages whose join can no longer complete (§4.3).
 //!
-//! A KeyPackage stays valid for [`rtk_mls::KEY_PACKAGE_LIFETIME`], because members read the commit
-//! that added it long after. Its private half opens the Welcome sealed to it and nothing else, so
-//! it goes much earlier: at once when the space was joined with another one or the request it was
-//! made for ended, and otherwise when no Welcome for it can arrive any more.
+//! A KeyPackage stays valid for [`rtk_mls::KEY_PACKAGE_LIFETIME`]. Its private half opens the
+//! Welcome sealed to it and nothing else, so it goes much earlier: at once when the space was joined
+//! with another one or the request it was made for ended, and otherwise when no Welcome for it can
+//! arrive any more.
 
 use rtk_proto::KeyPackageRef;
 use rtk_types::{DurationMs, SpaceId, Timestamp};
