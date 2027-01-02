@@ -2963,6 +2963,206 @@ async fn one_sided_changes() {
     assert_eq!(plan.unheard, [c.member.principal].into());
 }
 
+/// Two people whose devices have one number lose their server with its stores. Each agrees, votes and
+/// comes in as the person they are, and both write in the new conversation (§4.1, §18.4).
+#[test]
+fn two_people_with_one_device_number_go_on_in_a_new_conversation() {
+    run_journey(shared_number_opening);
+}
+
+/// Confirm `asked` on a separate device.
+async fn confirms(seat: &Seat, asked: rtk_types::ProposalId) -> SignedConfirmation {
+    let endpoint = &seat.member.endpoint;
+    let rendered = endpoint.proposal(asked).await.unwrap();
+    endpoint
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap()
+}
+type SignedConfirmation = rtk_proto::Signed<rtk_proto::CeremonyConfirmation>;
+
+async fn shared_number_opening() {
+    use rtk_broker::succession::fresh::{Assembly, Certificate};
+    let mut world = World::new().await;
+    world.pki.same_number = Some([63; 16]);
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &broker, 9246).await;
+    let mut b = Seat::new(&world.env, &world.pki, &broker, 9247).await;
+    assert_eq!(a.member.device, b.member.device);
+    assert_ne!(a.member.principal, b.member.principal);
+    sdk::introduce(&a.member, &b.member).await;
+    let space = a
+        .member
+        .endpoint
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    a.member
+        .endpoint
+        .publish_space(&a.client, space)
+        .await
+        .unwrap();
+    joins(&a, &b, space).await;
+    let role = rtk_sdk::RoleWrite {
+        role: "deputy".into(),
+        expected: Generation(0),
+        rights: ["space:admin", "invite"]
+            .map(|name| rtk_policy::Right::new(name).unwrap())
+            .into(),
+        constraints: Default::default(),
+        holders: [b.member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "answer for the group too".into(),
+        stop: Default::default(),
+    };
+    let id = a
+        .member
+        .endpoint
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+
+    // The replacement, on a machine of its own with empty stores.
+    let dir = world.env.path("elsewhere");
+    let stores = Stores::named(&world.env, "elsewhere").await;
+    let anchor = trusting(&world.pki).trust.unwrap().remove(0);
+    let path = common::write_config_for(&world.env, &dir, &stores, &[&anchor], "");
+    let text = std::fs::read_to_string(&path).unwrap().replacen(
+        "[state]\n",
+        "[state]\nsuccessor = 2\n",
+        1,
+    );
+    std::fs::write(&path, text).unwrap();
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    std::fs::create_dir_all(config.signing_directory()).unwrap();
+    common::private_file(&config.signing_directory().join("broker.seed"), &SECOND);
+    let successor = signer(&SECOND).verifying_key();
+    name_successor(&a, space).await;
+    let tip = a.say(space, "before the loss").await;
+    b.sees(space, tip, &["before the loss"]).await;
+    a.client.stop().await.unwrap();
+    b.client.stop().await.unwrap();
+    broker.shutdown().await;
+
+    let report = a
+        .member
+        .endpoint
+        .rebuild_lost(space, successor, None)
+        .await
+        .unwrap();
+    assert_eq!(report.statement.space.roster.len(), 2, "each has a place");
+    let rebuild = rtk_broker::Rebuild {
+        report,
+        former: None,
+        home: None,
+    };
+    let offer = Box::pin(rtk_broker::rebuild_succession(&config, rebuild))
+        .await
+        .unwrap();
+    let mut draft = rtk_sdk::FreshDraft {
+        reports: Vec::new(),
+        later: Vec::new(),
+        offer: offer.clone(),
+        members: None,
+    };
+    for seat in [&a, &b] {
+        let endpoint = &seat.member.endpoint;
+        let history = endpoint.succession_history(offer.clone()).await.unwrap();
+        draft.reports.push(history);
+        let later = endpoint.later_changes(offer.clone()).await.unwrap();
+        draft.later.extend(later);
+    }
+    let mut agreements = Vec::new();
+    for seat in [&a, &b] {
+        let endpoint = &seat.member.endpoint;
+        let (plan, asked) = endpoint.agree_draft(draft.clone()).await.unwrap();
+        assert_eq!(
+            plan.members,
+            [a.member.principal, b.member.principal].into()
+        );
+        let asked = asked.unwrap_err();
+        let yes = confirms(seat, asked).await;
+        endpoint.confirm_membership(asked, yes).await.unwrap();
+        let (_, agreed) = endpoint.agree_draft(draft.clone()).await.unwrap();
+        agreements.push(agreed.unwrap());
+    }
+    agreements.sort_by_key(|agreement| agreement.statement.principal);
+    let mut ballots = Vec::new();
+    for seat in [&a, &b] {
+        let endpoint = &seat.member.endpoint;
+        let vote = || endpoint.appoint_fresh(draft.clone(), agreements.clone());
+        let asked = vote().await.unwrap().1.unwrap_err();
+        let yes = confirms(seat, asked).await;
+        endpoint.confirm_fresh(asked, yes).await.unwrap();
+        ballots.push(vote().await.unwrap().1.unwrap());
+    }
+    let certificate = Certificate { offer, ballots };
+    let (plan, certificate) = a.member.endpoint.certify_fresh(certificate).await.unwrap();
+    let next = plan.destination;
+    for seat in [&a, &b] {
+        let assembled = seat
+            .member
+            .endpoint
+            .assemble_fresh(certificate.clone(), agreements.clone());
+        assert_eq!(assembled.await.unwrap().destination, next);
+    }
+    let mut shown = Assembly {
+        certificate,
+        agreements,
+    };
+    for ballot in &mut shown.certificate.ballots {
+        ballot.later.clear();
+    }
+    let (_, work) = Box::pin(rtk_broker::accept_fresh_agreements(&config, shown))
+        .await
+        .unwrap();
+    let work = work.into_iter().next().unwrap();
+
+    let (organizer, other) = if plan.organizer == a.member.principal {
+        (&mut a, &mut b)
+    } else {
+        (&mut b, &mut a)
+    };
+    let (first, second) = (&organizer.member.endpoint, &other.member.endpoint);
+    let letters = first.fresh_invitations(next).await.unwrap();
+    let [(invited, letter)] = letters.try_into().unwrap();
+    assert_eq!(invited, other.member.principal);
+    let answer = second.consent_fresh(letter).await.unwrap();
+    first.take_lost_home(next, work).await.unwrap();
+    let opening = first.fresh_opening(next).await.unwrap();
+    let receipt = Box::pin(rtk_broker::open_successor(&config, opening))
+        .await
+        .unwrap();
+    first.activate_fresh(receipt.clone()).await.unwrap();
+    let server = Box::pin(rtk_broker::launch(&config, false)).await.unwrap();
+    organizer.connect(&world, next, server.local_addr).await;
+    let first = &organizer.member.endpoint;
+    let welcome = first.admit_fresh(&organizer.client, answer).await.unwrap();
+    second.enter_fresh(receipt, welcome).await.unwrap();
+    other.connect(&world, next, server.local_addr).await;
+
+    let seq = organizer.say(next, "the organizer is here").await;
+    other.sees(next, seq, &["the organizer is here"]).await;
+    let seq = other.say(next, "and so is the other").await;
+    let both = ["the organizer is here", "and so is the other"];
+    organizer.sees(next, seq, &both).await;
+    let info = organizer.member.endpoint.space_info(next).await.unwrap();
+    assert_eq!(info.members, plan.members);
+    organizer.client.stop().await.unwrap();
+    other.client.stop().await.unwrap();
+    server.shutdown().await;
+}
+
 async fn temporary_administrator(expire_before_transfer: bool) {
     let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
