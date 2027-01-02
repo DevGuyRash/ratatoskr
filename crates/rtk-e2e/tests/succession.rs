@@ -30,14 +30,21 @@ struct Seat {
     client: BrokerClient,
 }
 
-/// Nothing that the programs of `seats` send by themselves is under way, and each of them has read
-/// all that there is.
+/// Nothing that the programs of `seats` do by themselves is under way: the policy says what the
+/// roles say, which the first of them may see to, and each has sent and read all that there is.
 async fn at_rest(seats: &[&Seat], space: SpaceId) {
-    sdk::eventually(&seats[0].member.endpoint, || async {
+    let first = &seats[0].member.endpoint;
+    sdk::eventually(first, || async {
+        if !matches!(
+            first.align_broker_rights(&seats[0].client, space).await,
+            Ok(false)
+        ) {
+            return false;
+        }
         let mut ends = std::collections::BTreeSet::new();
         for seat in seats {
             let endpoint = &seat.member.endpoint;
-            if endpoint.unsent(space).await.unwrap() > 0 {
+            if endpoint.owes(space).await.unwrap() {
                 return false;
             }
             seat.client.read_through(space, sdk::WAIT).await.unwrap();
@@ -977,10 +984,6 @@ fn a_page_kept_after_a_key_change_leads_a_custodian_to_the_next_server() {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     run_journey(|| async {
         let mut world = World::new().await;
-        // A server keeps this key when it changes the others, and only so its members go on with it.
-        world.pki.kt_trust.vrf = BrokerKeys::from_seed(&world.env.seed, "rtk.broker.kt")
-            .unwrap()
-            .transparency_vrf();
         let first = world.start(world.env.seed, None).await.unwrap();
         let mut a = Seat::new(&world.env, &world.pki, &first, 9271).await;
         let owner = a.member.endpoint.clone();
@@ -1000,6 +1003,13 @@ fn a_page_kept_after_a_key_change_leads_a_custodian_to_the_next_server() {
         a.client.stop().await.unwrap();
         first.shutdown().await;
 
+        // A server keeps the key that proves names when it changes the others, and its members go on
+        // only then. They were enrolled by another log here.
+        world.pki.kt_trust.vrf = BrokerKeys::from_seed(&world.env.seed, "rtk.broker.kt")
+            .unwrap()
+            .transparency_vrf();
+        a.reopens(&world.pki).await;
+        let owner = a.member.endpoint.clone();
         let change = world.change_keys(world.env.seed).await;
         let present = change.verify().unwrap().broker;
         let line = rtk_broker::KeyLine::new(vec![change.clone()]);
@@ -1250,7 +1260,7 @@ async fn groups_move_one_by_one() {
         .await;
     b.say(theirs, "at the second").await;
     // Being served by the same replacement opens nobody else's group. An honest program doesn't even
-    // ask, so this one is told that it takes part in that move.
+    // ask, so this one is told that it takes part in that move. The server doesn't even open a session.
     b.client.stop().await.unwrap();
     let records = "main.sdk_records(kind, key, value)";
     let (of_a, of_b) = (&a.member.db, &b.member.db);
@@ -1265,21 +1275,21 @@ async fn groups_move_one_by_one() {
         [ours.as_bytes()],
     );
     assert_eq!(taken.unwrap(), 1);
-    b.connect(&world, ours, second.local_addr()).await;
-    let snooped = b
-        .client
-        .request::<_, wire::SpaceSearchResults>(
-            &wire::SpaceSearch {
-                space: ours,
-                query: String::new(),
-                order: wire::PostOrder::Newest,
-                before: None,
-                limit: 1,
-            },
-            sdk::WAIT,
-        )
-        .await;
-    assert_eq!(snooped.unwrap_err().outcome(), Outcome::NotAdmitted);
+    let snooping = BrokerClient::start_successor(
+        b.member.endpoint.clone(),
+        connector(&world.env, &world.pki, second.local_addr()),
+        ours,
+    );
+    let mut status = snooping.status();
+    let refused = status.wait_for(|status| {
+        let stranger = Outcome::NotAdmitted;
+        matches!(status, rtk_sdk::ClientStatus::Disconnected(Some(why)) if *why == stranger)
+    });
+    tokio::time::timeout(sdk::WAIT, refused)
+        .await
+        .unwrap()
+        .unwrap();
+    snooping.stop().await.unwrap();
     db.execute(
         "DELETE FROM main.sdk_records WHERE kind = 'succession-moves' AND key = ?1",
         [ours.as_bytes()],
@@ -1505,6 +1515,8 @@ async fn copy_follows(kind: Move) {
     }
     let [source, destination] = <[_; 2]>::try_from(spaces).unwrap();
     let (original, copy) = copies(&world.pki, &author, &copier, &reader, source, destination).await;
+    at_rest(&[&author, &copier], source).await;
+    at_rest(&[&reader, &copier], destination).await;
     for seat in [&author, &copier, &reader] {
         seat.client.register_endpoint_state().await.unwrap();
         seat.client.stop().await.unwrap();

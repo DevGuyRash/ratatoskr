@@ -4426,11 +4426,13 @@ const ALTERED_HEADER: &str = "test-altered-header";
 const ALTERED_BODY: &str = "test-altered-body";
 #[cfg(feature = "test-support")]
 impl crate::Endpoint {
-    /// Test support: how many of its messages to `space` this endpoint has still to send.
-    pub async fn unsent(&self, space: SpaceId) -> Result<usize> {
+    /// Test support: whether this endpoint has still to send something to `space`, or to renew its
+    /// keys there.
+    pub async fn owes(&self, space: SpaceId) -> Result<bool> {
         self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
             let open = ctx.tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())?;
-            Ok(open.len())
+            Ok(record.erasure_pending || record.pending_commit.is_some() || !open.is_empty())
         })
         .await
     }
