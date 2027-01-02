@@ -1289,6 +1289,8 @@ fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)
     })
 }
 fn entry() -> Result<()> {
+    #[cfg(windows)]
+    rtk_net::install_loopback_connector(|address| Box::pin(rtk_ipc::door::connect(address)));
     #[cfg(unix)]
     rtkd_core::process::without_core_dumps()?;
     rtk_api::register_diagnostics();

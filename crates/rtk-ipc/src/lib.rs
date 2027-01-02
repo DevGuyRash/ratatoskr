@@ -37,6 +37,8 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 
 #[cfg(windows)]
+pub mod door;
+#[cfg(windows)]
 mod windows;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
@@ -44,8 +46,8 @@ use tokio::net::UnixListener as Listener;
 pub use tokio::net::UnixStream as LocalStream;
 #[cfg(windows)]
 pub use windows::{
-    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream,
-    current_account, peer_credentials,
+    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream, contained,
+    container_sid, current_account, peer_credentials,
 };
 #[cfg(windows)]
 use windows::{Listener, accept as accept_transport};
@@ -60,6 +62,79 @@ pub use {
 };
 #[cfg(windows)]
 pub use {IpcListener as NamedPipeListener, connect_local as connect_named_pipe};
+
+#[cfg(target_os = "macos")]
+static SANDBOXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether this installed service is in the App Sandbox, by what macOS does: everybody may write to
+/// `/private/tmp`, and only a policy such as the sandbox answers that with "not permitted". Which
+/// policy it was no program can ask (<https://developer.apple.com/forums/thread/858464>).
+#[cfg(target_os = "macos")]
+pub fn observe_service_sandbox() -> bool {
+    use rtk_crypto::log::{Step, note};
+    *SANDBOXED.get_or_init(|| {
+        let refused = tempfile::tempfile_in("/private/tmp")
+            .is_err_and(|error| error.raw_os_error() == Some(nix::libc::EPERM));
+        note!(
+            Info,
+            Step::Process,
+            "an installed service tried to write outside what the App Sandbox leaves it",
+            refused
+        );
+        refused
+    })
+}
+
+/// What this process can report about its own confinement (PRD §17.5).
+/// This never supplies agent execution evidence.
+pub fn service_confinement() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(sandboxed) = SANDBOXED.get() {
+        return Some(if *sandboxed {
+            "App Sandbox. This process was refused a write outside the paths its signed starter names. The sandbox launcher and the operator's agent starter run outside it.".into()
+        } else {
+            "Not confined. This build carries no signed App Sandbox starters, so its services have all the rights of their own accounts.".into()
+        });
+    }
+    #[cfg(windows)]
+    if rtk_crypto::private_fs::in_container() {
+        let held = rtk_crypto::private_fs::network_capabilities()
+            .map(|names| names.join(", "))
+            .unwrap_or_else(|_| "unknown".into());
+        let local = if door::unavailable_seen() {
+            "A local TCP address could not be reached through the supervisor pipe during this run."
+        } else {
+            "Loopback TCP uses the supervisor pipe."
+        };
+        return Some(format!(
+            "AppContainer observed. Network capabilities observed: {held}. Restricted service SID configured, not measured. {local} Local UDP and source-bound loopback connections are unavailable through that pipe. The WSL launcher runs outside the container under its ordinary service token."
+        ));
+    }
+    None
+}
+
+/// Keep this value alive while serving. On Windows it owns the supervisor's
+/// loopback registration, including the externally visible port.
+pub struct Listening {
+    pub socket: tokio::net::TcpListener,
+    pub address: std::net::SocketAddr,
+    #[cfg(windows)]
+    _registration: Option<door::Registration>,
+}
+
+pub async fn listen(address: std::net::SocketAddr) -> std::io::Result<Listening> {
+    #[cfg(windows)]
+    if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() {
+        return door::listen(address).await;
+    }
+    let socket = tokio::net::TcpListener::bind(address).await?;
+    Ok(Listening {
+        address: socket.local_addr()?,
+        socket,
+        #[cfg(windows)]
+        _registration: None,
+    })
+}
 
 /// The Unix effective UID, or zero on Windows, where `account_id` numbers the other accounts.
 /// Windows authorization compares the full token SID at the OS boundary.

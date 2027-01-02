@@ -180,7 +180,7 @@ Once you have a `credential`, delete the invitation and run `rtk daemon run`. Le
 
 ### Start an agent under the installed launcher
 
-On a Linux or FreeBSD system install an administrator can arrange for a wake to start an agent without a logged-in operator. The agent loses access to the operator’s session, home directory and environment. Its only persistent writable directory is the workspace and its only network route is the gate. The Linux keeper builds the namespace sandbox. FreeBSD uses the installation’s launcher service to create a VNET jail.
+On a system install an administrator can arrange for a wake to start an agent without a logged-in operator. The agent loses access to the operator’s session, home directory and environment. Its only network route is the gate. The Linux keeper builds the namespace sandbox. FreeBSD uses the installation’s launcher service to create a VNET jail. On both, its only persistent writable directory is the workspace. macOS and Windows differ: see [below](#on-macos-and-windows).
 
 1. Choose an installed program and a separate directory for each agent. For the example below, create `/srv/agents` owned by root with mode `0755` and `/srv/agents/bob` owned by `rtk-endpoint` with mode `0700`. Keep the workspace outside Ratatoskr state, sockets, configuration and installation files. On Linux use `systemctl edit rtkd-run.service` to add `ReadWritePaths=/srv/agents/bob` under `[Service]` so the service can write there. Make the installed `rtk` available under `/usr/local/bin` or `/usr/bin` if the agent calls it.
 2. As administrator write `/etc/ratatoskr/agents-endpoint.toml` with owner root and mode `0644`. Only root may write the file and its parent directories. Use an absolute program path. On FreeBSD it must exist inside the jail. Use the agent name from enrollment or its quoted principal ID, or use `[agent]` for the service’s own agent.
@@ -195,6 +195,22 @@ On a Linux or FreeBSD system install an administrator can arrange for a wake to 
 4. Check `rtk --service endpoint adapter status` and send a wake. A connected starter checks the operator’s private list. If both lists name the agent, clear the duplicate and let the starter check again. A failed confinement leaves the wake waiting and the reason in status. The service never sends that launch to the operator’s session.
 
 The keeper releases the briefing and the single-run credential only after checking confinement. The latest run in status and the class other members see can differ. Each agent device needs fresh evidence after restart. A disconnected container, an unobserved launch, changed agent configuration or an independent client using that agent’s credential can withdraw X2 at the next publication. After independent use, stop the outside client and restart the service before the next confined run.
+
+#### On macOS and Windows
+
+The installation's launcher service starts the agent in a Linux virtual machine without a network. Install with `--agent-image` ([how](notes/agent-machines.md#the-image)); without the image or the program that runs virtual machines, nothing starts and the status says what is missing. The machine sees no folder of this computer and keeps nothing after a run, so the agent has to get what it needs from its messages and the image.
+
+Write the list as above, with these differences:
+
+- On macOS it is `/etc/ratatoskr/agents-endpoint.toml`. On Windows it is `%ProgramData%\Ratatoskr\agents-endpoint.toml`, and only the administrators may be able to change it. It has to belong to the group: `icacls FILE /setowner "*S-1-5-32-544"`.
+- The command is a path in the image, and there is no `workspace`:
+
+   ```toml
+   [agents.bob]
+   command = ["/usr/local/bin/worker", "--batch"]
+   ```
+
+None of this has run on either system.
 
 ### Before sending to a wider audience
 
@@ -330,11 +346,11 @@ A touch proves that somebody was there. It does not prove what they read (PRD §
 
 What remains: a program that controls the screen you read can show one thing and have you sign another. Touch the key only in your own session, never when something in your agents' account asks for it. Anybody who administers the computer can change what every account sees. Where you share an account with your agents, one of them could enroll a key of its own before you do, because Ratatoskr does not check who made a key. Compare `rtk controller get` with your key after enrolling.
 
-What a touch cannot do anywhere:
+When your session is separate from your agents, use `rtk confirm PROPOSAL --security-key` to grant pass-through, authorize a high-value write, issue a cloud token from a held key or increase a use count. Check the recipient, destination, limits and expiry. Each connected controller key signs each grant with a separate touch. One final touch confirms the activation and all the grants together. If two signatures are required, touching the same key twice counts only once.
 
-- **Show a stored secret.** Every program of this computer could read the screen. Run `rtkd device reveal` on another device of yours.
-- **Sign a controller grant.** Passing a secret through to an agent, making a high-value write that requires a grant, issuing a cloud token with a held key and increasing a use count enough to need a second signature all require a controller grant. Give the proposal to `rtkd device confirm` on a separate device.
-- **Approve an agent that enrolls by device code.** `rtk enroll --approve-device-code` signs on the device where it runs, and that has to be one without agents.
+To see a stored secret, run `rtkd device reveal` on another device of yours. A touch cannot authorize showing it on this computer.
+
+To approve a headless agent from the installed person’s session, run `rtk --service endpoint enroll --approve-device-code TICKET --args @approval.json --security-key`. Enter the short code and compare the agent’s device, principal and plan before touching the key. The daemon signs the certificate with your enrolled device key. The authority also checks the touch and your session’s separation.
 
 Where a touch counts as CC-2, it also activates a secret and answers a review of your organization. For a proposal that reached you as a file, run `rtk confirm PROPOSAL --security-key --proposal-file FILE` and send back the confirmation it prints.
 
@@ -795,7 +811,9 @@ A message that was sent after the backup and deleted for everybody leaves no suc
 
 **If an earlier build already shows `contradicted`**, check `rtk space recovery SPACE`. Older builds could record `burn head regression` after a restore. Updating does not clear that verdict, and the same warning can also mean the server’s signed time went backwards. Preserve the evidence, check the restore with the operator and compare records with the other members over a separate channel. Follow the contradiction guidance in the report and continue in a new space with the members you trust. Acknowledging a broker loss cannot clear a contradiction.
 
-**A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup comes back with its members, its keys and its policy, and without its messages: it goes on only if the journals account for every place in it.
+**What members give back.** A reconnecting device compares the restored log with its own deliveries and the server’s signed lengths. When it finds a shorter log it returns a matching signature with its next deletion check. The server verifies the signature and space and checks the position under the same lock it uses to accept messages. If the log is still short, the space stops taking new messages. The operator’s log gives the first missing position and the furthest position that proof covers. Startup reports the first missing position again. The device marks messages beyond the surviving record in their disclosure limits. It uploads no message body and restores no file use.
+
+A signature proves how far the log went at least. It cannot establish where the log ended. A member who was offline may have more, and until proof arrives the server may not know of a loss. Compare records before accepting new writes. Where the backup and journals account for every position, including messages accounted for by deletion notices, members continue in the same space once their devices verify the record and any device loss is acknowledged. Acknowledging a missing interval cannot authorize reusing its numbers. When no backup accounts for it, use `rtk space recover` with the step `propose` to agree on a new space. A space created after the backup comes back with its members, keys and policy, subject to the same checks.
 
 **When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
 

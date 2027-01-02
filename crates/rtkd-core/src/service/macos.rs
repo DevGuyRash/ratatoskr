@@ -140,6 +140,7 @@ pub(super) fn delete_account(_root: &Path, user: &str) -> Result<()> {
         }
     }
     printed("/usr/bin/dscacheutil", &["-flushcache"])?;
+    super::app_sandbox::forget(user);
     Ok(())
 }
 

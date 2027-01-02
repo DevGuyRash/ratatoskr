@@ -32,6 +32,8 @@ mod elsewhere;
     windows
 ))]
 pub use elsewhere::remote_custodian;
+#[cfg(target_os = "macos")]
+mod app_sandbox;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 mod launchd;
@@ -62,7 +64,7 @@ pub use install::{SystemInstaller, remove_services, uninstall};
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use installation::record_file;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
@@ -315,7 +317,7 @@ impl Service {
             .join("control.sock")
     }
     /// Every service an installation can have.
-    fn all() -> impl Iterator<Item = Self> {
+    pub fn all() -> impl Iterator<Item = Self> {
         [Self::Endpoint, Self::Gateway]
             .into_iter()
             .chain(BridgePlatform::ALL.map(Self::Bridge))
@@ -327,17 +329,31 @@ impl Service {
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// For a keeper under the service account. Separate from the operator socket.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn keeper_socket(self) -> PathBuf {
+        // A pipe has an access list of its own and needs no directory.
+        #[cfg(windows)]
+        return self.api_socket().with_file_name("keeper.sock");
+        #[cfg(not(windows))]
         self.api_socket()
             .with_file_name("private")
             .join("keeper.sock")
     }
 
     /// The administrator's activation list, independent of the operator's session.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn agent_programs(self) -> Result<Option<Vec<u8>>> {
-        installation::record_file(&self.configured("agents", "toml"))
+        record_file(&self.configured("agents", "toml"))
     }
 
     /// Only a dedicated workspace below directories the administrator controls.
@@ -453,7 +469,13 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
         target_os = "freebsd",
         windows
     ))]
-    if Service::of_state(state).is_some() || Service::of_state(&state.canonicalize()?).is_some() {
+    if Service::of_state(state).is_some() || {
+        #[cfg(windows)]
+        let path = rtk_crypto::private_fs::canonical(state)?;
+        #[cfg(not(windows))]
+        let path = state.canonicalize()?;
+        Service::of_state(&path).is_some()
+    } {
         return configuration(Service::Endpoint, "release-history")?
             .map(|bytes| {
                 let history = rtk_codec::from_slice(&bytes)
@@ -774,20 +796,22 @@ impl SystemInstall {
     /// What this platform's service manager reads.
     pub fn native(request: &SystemInstallRequest) -> Result<Self> {
         if cfg!(target_os = "macos") {
-            Self::launchd(request)
+            Self::launchd(request, cfg!(signed_services))
         } else if cfg!(target_os = "freebsd") {
             Self::rcd(request)
         } else {
             Self::systemd(request)
         }
     }
-    pub fn launchd(request: &SystemInstallRequest) -> Result<Self> {
+    /// `sandboxed`: whether this build carries the signed programs that start each service in the
+    /// App Sandbox.
+    pub fn launchd(request: &SystemInstallRequest, sandboxed: bool) -> Result<Self> {
         let executable = checked(request)?;
         if request.cells {
             return Err(Error::absent("a veiled cell needs Linux"));
         }
         Ok(Self {
-            files: launchd::definitions(executable, &request.services, request.launcher),
+            files: launchd::definitions(executable, &request.services, request.launcher, sandboxed),
         })
     }
     pub fn rcd(request: &SystemInstallRequest) -> Result<Self> {

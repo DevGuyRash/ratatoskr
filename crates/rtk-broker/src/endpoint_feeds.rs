@@ -158,7 +158,7 @@ where
             .control_after
             .filter(|_| query.spaces.len() == 1)
             .map(|after| ((caller.address(), caller.key), after));
-        let observed = crate::space::observe(shared, *space, at, reader).await?;
+        let observed = crate::space::observe(shared, *space, at, reader, None).await?;
         custody = observed.custody;
         if let Some(through) = observed.through {
             logs.push((*space, through));

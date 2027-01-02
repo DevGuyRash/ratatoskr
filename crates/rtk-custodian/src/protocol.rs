@@ -12,7 +12,7 @@ use rtk_proto::{
     UseRequest, UseResult,
 };
 use rtk_secrets::CellId;
-use rtk_secrets::policy::{ControllerGrant, UsePolicy};
+use rtk_secrets::policy::UsePolicy;
 use rtk_types::{
     ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
     SecretHandleId, Seq, SpaceId, Timestamp,
@@ -281,7 +281,7 @@ pub enum IngestCall {
         /// That device's key, from KT.
         device_key: VerifyingKey,
         /// The controller grants the confirming device rendered with the activation.
-        grants: Vec<Signed<ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
     },
 }
 
@@ -411,9 +411,17 @@ impl AuthorityChange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantFacts {
     /// The signed grant.
-    pub grant: Signed<ControllerGrant>,
-    /// The creator's controller key.
-    pub key: VerifyingKey,
+    pub grant: rtk_secrets::policy::SignedGrant,
+    /// The creator's native controller key, in its original wire form.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rtk_codec::present"
+    )]
+    pub key: Option<VerifyingKey>,
+    /// The controller from the verified directory for a WebAuthn grant, instead of a native key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<Box<rtk_proto::KeyMaterial>>,
     /// The signer is a human controller.
     pub human: bool,
     /// The controller set's separation class.
@@ -737,7 +745,7 @@ pub enum GateCall {
         handle: SecretHandleId,
         confirmation: Signed<CeremonyConfirmation>,
         device_key: VerifyingKey,
-        grants: Vec<Signed<ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
         evidence: crate::ingest::Delivery,
     },
     /// §17.3. Begin the bound use, pausing after TLS until the endpoint checks the source.

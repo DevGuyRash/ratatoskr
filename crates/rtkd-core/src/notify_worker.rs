@@ -23,6 +23,7 @@ use rtk_custodian::{
     adapter::platform::{Profile, Request},
     protocol::{GateAnswer, GateCall, UseCall},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId};
@@ -121,7 +122,12 @@ async fn run<G: Gate + 'static>(
     }) {
         Ok(workers) => workers,
         Err(error) => {
-            tracing::error!(outcome = %error.outcome(), "notify worker limits");
+            note!(
+                Error,
+                Step::Worker,
+                "notify workers do not start",
+                outcome = error.outcome()
+            );
             return;
         }
     };
@@ -156,7 +162,13 @@ async fn run<G: Gate + 'static>(
             Ok(None) => continue,
             Err(error) => {
                 // No endpoint, broker or carrier yet is normal during startup.
-                tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+                note!(
+                    Debug,
+                    Step::Worker,
+                    "notify pass skipped",
+                    retry = TICK,
+                    outcome = error.outcome()
+                );
                 continue;
             }
         };
@@ -191,9 +203,24 @@ async fn run<G: Gate + 'static>(
                         break;
                     }
                     if let Err(error) = deliver(
-                        &context, &uses, &workers, &runtime, client.clone(), carrier, id, destination,
-                    ).await {
-                        tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
+                        &context,
+                        &uses,
+                        &workers,
+                        &runtime,
+                        client.clone(),
+                        carrier,
+                        id,
+                        destination,
+                    )
+                    .await
+                    {
+                        note!(
+                            Warn,
+                            Step::Delivery,
+                            "notify registration pass failed",
+                            registration = id,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             });
@@ -212,7 +239,12 @@ fn finished(
     let id = match done {
         Ok((id, ())) => id,
         Err(error) => {
-            tracing::warn!("notify registration task failed");
+            note!(
+                Error,
+                Step::Worker,
+                "notify registration task failed",
+                panicked = error.is_panic()
+            );
             error.id()
         }
     };
@@ -230,6 +262,7 @@ async fn deliver<G: Gate + 'static>(
     registration: rtk_types::RegistrationId,
     destination: &rtk_api::dto::NotifySpace,
 ) -> Result<()> {
+    let id = registration;
     let registration = Registration::open(
         crate::ops::notify::enabled::store(context, destination.space)?,
         registration,
@@ -271,7 +304,13 @@ async fn deliver<G: Gate + 'static>(
         .await
         .map_err(|error| Error::refused(error.outcome(), "notify sender"))?;
     if let Some(outcome) = report.deferred {
-        tracing::info!(%outcome, "notice not delivered");
+        note!(
+            Info,
+            Step::Delivery,
+            "notice not delivered yet",
+            registration = id,
+            outcome
+        );
     }
     Ok(())
 }
@@ -519,11 +558,23 @@ impl<G: Gate> SecretUse<G> {
             secret_state::save_rejected(state, entry.handle, &held)
         };
         if let Err(error) = counted.await {
-            tracing::warn!(outcome = %error.outcome(), "a rejected signature is on the custodian's record only");
+            note!(
+                Warn,
+                Step::Custodian,
+                "a rejected signature is on the custodian's record only",
+                handle = entry.handle,
+                outcome = error.outcome()
+            );
         }
         // The signature is no better for the space not knowing yet.
         if let Err(error) = self.tell_rejections(false).await {
-            tracing::warn!(outcome = %error.outcome(), "rejected signatures not yet on the space's record");
+            note!(
+                Warn,
+                Step::Custodian,
+                "rejected signatures not yet on the space's record",
+                handle = entry.handle,
+                outcome = error.outcome()
+            );
         }
     }
 

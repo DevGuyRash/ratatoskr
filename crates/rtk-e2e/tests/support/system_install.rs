@@ -2298,7 +2298,7 @@ fn with_a_security_key(options: &[String]) {
     assert_eq!(key.touches(), before + 1);
 
     // §20.1: the custodian takes the touch for what a secret may be used for. A secret that would be
-    // passed through needs a grant from another device, and nobody is asked to touch anything.
+    // passed through also takes a separate touch for its controller grant.
     let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
     let value = hex(&rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng)
         .public_key()
@@ -2337,13 +2337,12 @@ fn with_a_security_key(options: &[String]) {
             "rate": {"uses": 100, "per": 60_000},
         }]);
     });
-    let refusal = with_key(PERSON, &["confirm", through.as_str(), "--security-key"]);
-    refused(&refusal, "separation-required");
-    assert!(
-        refusal.to_string().contains("rtkd device confirm"),
-        "{refusal}"
-    );
-    assert_eq!(key.touches(), before + 1);
+    let confirm = ["confirm", through.as_str(), "--security-key"];
+    refused(&with_key(OPERATOR, &confirm), "separation-required");
+    let before = key.touches();
+    let activated = with_key(PERSON, &confirm);
+    assert_eq!(activated["reply"]["status"], "completed", "{activated}");
+    assert_eq!(key.touches(), before + 2);
 }
 
 /// The operator asks `service` for a space of several parties.

@@ -243,19 +243,29 @@ impl Custodian {
             .as_ref()
             .ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
         let confirmed = self.confirmed_creation(creator, &child.policy, approval)?;
-        // Issuance needs the controller's own grant. A security key cannot sign it.
-        if confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice {
-            return Err(Outcome::SeparationRequired.into());
+        let touch = crate::named::touches(confirmed);
+        if (touch || self.stands_apart())
+            && confirmed.proposal != crate::ingest::proposal_id(&child.policy)?
+        {
+            return Err(Outcome::CeremonyRequired.into());
         }
-        let controllers = if self.stands_apart() {
+        let controllers = if touch {
+            self.touching_person(
+                caller,
+                confirmed,
+                &approval.device_key,
+                &approval.delivery.named,
+            )
+            .await?
+            .controllers
+        } else if confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice {
+            return Err(Outcome::SeparationRequired.into());
+        } else if self.stands_apart() {
             let evidence = approval
                 .delivery
                 .named
                 .iter()
                 .find(|evidence| evidence.named.statement.device == confirmed.device);
-            if confirmed.proposal != crate::ingest::proposal_id(&child.policy)? {
-                return Err(Outcome::CeremonyRequired.into());
-            }
             let admitted = self
                 .inner
                 .import_device
@@ -272,34 +282,39 @@ impl Custodian {
             )
             .await?
             .controllers
-            .into_iter()
-            .filter_map(|material| match material {
-                rtk_proto::KeyMaterial::Ed25519(key) => Some(key),
-                _ => None,
-            })
-            .collect()
         } else {
-            plan.exchange.controllers.clone()
+            plan.exchange
+                .controllers
+                .iter()
+                .copied()
+                .map(rtk_proto::KeyMaterial::Ed25519)
+                .collect()
         };
         let granted = approval.grants.iter().any(|grant| {
-            controllers.iter().any(|key| {
-                VerifiedControllerGrant::verify(
-                    grant,
-                    // What `confirmed_creation` just established for everything in `grants`.
-                    &ControllerEvidence {
-                        creator: caller,
-                        key: *key,
-                        human: true,
-                        separation: rtk_types::ControllerSeparation::Cc1,
-                        user_verified: true,
-                        ceremony_completed: true,
-                    },
-                    now,
-                )
-                .is_ok_and(|grant| {
-                    grant.permits(ControllerGrantKind::Issue, policy, caller, clause, now)
+            grant.covers(&child.policy)
+                && controllers.iter().any(|key| {
+                    (touch || matches!(key, rtk_proto::KeyMaterial::Ed25519(_)))
+                        && VerifiedControllerGrant::verify(
+                            grant,
+                            // What `confirmed_creation` just established for everything in `grants`.
+                            &ControllerEvidence {
+                                creator: caller,
+                                key: key.clone(),
+                                human: true,
+                                separation: if touch {
+                                    rtk_types::ControllerSeparation::Cc2
+                                } else {
+                                    rtk_types::ControllerSeparation::Cc1
+                                },
+                                user_verified: true,
+                                ceremony_completed: true,
+                            },
+                            now,
+                        )
+                        .is_ok_and(|grant| {
+                            grant.permits(ControllerGrantKind::Issue, policy, caller, clause, now)
+                        })
                 })
-            })
         });
         if !granted {
             return Err(Outcome::CeremonyRequired.into());

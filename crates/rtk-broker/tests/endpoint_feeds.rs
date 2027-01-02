@@ -400,6 +400,7 @@ fn space_cursor(snapshot: &FeedSnapshot, space: SpaceId) -> FeedCursor {
 
 async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
     let query = rtk_broker::burn_feed::Query {
+        witnessed: None,
         space,
         after: 0,
         nonce: [random16(), random16()].concat().try_into().unwrap(),

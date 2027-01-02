@@ -1277,3 +1277,73 @@ async fn files_queued_while_the_server_was_away_arrive_with_their_message() {
     author.close().await;
     broker.stop().await;
 }
+
+/// §19. No authority change reveals the lost text. A member brings back
+/// just the server's signature. The protection must survive that session.
+async fn a_member_proves_a_lost_suffix(backend: Backend, signed_length: bool) {
+    let Some((world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let space = world.space;
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+    let original = Stores::main(&world.env);
+    let broker = world.runs(&original).await;
+    let author = world.returns(&world.owner).await;
+    let message = world.owner_said(&author, "kept on the device").await;
+    if signed_length {
+        author.synchronize_burns().await.unwrap();
+    }
+    author.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    assert!(broker.report.closed_spaces.is_empty());
+    let author = world.returns(&world.owner).await;
+    let view = world.owner.endpoint.message_view(message).await.unwrap();
+    assert_eq!(view.text.as_deref(), Some("kept on the device"));
+    assert!(
+        view.disclosures
+            .unwrap()
+            .limits
+            .iter()
+            .any(|line| line.contains("restored server no longer holds"))
+    );
+    author.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    assert_eq!(broker.report.closed_spaces, [(space, message.seq)]);
+    let reader = world.returns(&world.guest).await;
+    assert!(
+        world
+            .trouble(&world.guest)
+            .await
+            .regressions
+            .iter()
+            .any(|(loss, _)| loss.space == Some(space))
+    );
+    assert!(
+        world
+            .guest
+            .endpoint
+            .history_entry(message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    reader.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_returns_a_delivery_after_sqlite_restore() {
+    a_member_proves_a_lost_suffix(Backend::Sqlite, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_returns_a_signed_length_after_postgres_restore() {
+    a_member_proves_a_lost_suffix(Backend::Postgres, true).await;
+}

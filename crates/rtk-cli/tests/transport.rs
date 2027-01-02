@@ -557,3 +557,56 @@ async fn every_plain_command_sends_its_request_and_exits_by_the_table() {
     }
     assert!(tried > 100, "{tried}");
 }
+
+/// PRD §9.4. The caller sees the warning even while the daemon still holds the answer.
+#[tokio::test]
+async fn warn_about_expired_file_keys_before_reporting() {
+    use rtk_types::{HeaderDigest, MessageRef, PrincipalId, Seq, SpaceId};
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let listener = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id())
+        .await
+        .unwrap();
+    let message = MessageRef {
+        space: SpaceId::from_bytes([3; 16]),
+        seq: Seq(2),
+        header_digest: HeaderDigest::from_bytes([4; 32]),
+    };
+    let args = json!({
+        "messages":[message], "moderator":PrincipalId::from_bytes([5; 16]), "reason":"private text"
+    })
+    .to_string();
+    let mut child = rtk(&path)
+        .args(["--json", "report", "--args", &args])
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut stream, bytes) = tokio::time::timeout(WAIT, asked(&listener)).await.unwrap();
+    let operation = rtk_api::OperationId::Report;
+    assert!(
+        String::from_utf8_lossy(&bytes).starts_with(&format!("POST {} ", operation.spec().path()))
+    );
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let warning = tokio::time::timeout(WAIT, lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        warning.contains("file keys") && warning.contains("expired"),
+        "{warning}"
+    );
+    assert!(!warning.contains("private text"));
+    answer(
+        &mut stream,
+        &rtk_cli::reported(operation, rtk_types::Outcome::NotVisible, None),
+    )
+    .await;
+    let output = tokio::time::timeout(WAIT, child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["reply"]["outcome"], "not-visible");
+}

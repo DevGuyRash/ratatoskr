@@ -10,7 +10,7 @@ use rtk_proto::{Frame, FrameBody, Signed};
 use rtk_types::HasOutcome;
 use rtk_types::{Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
-mod approval;
+pub(crate) mod approval;
 #[cfg(feature = "opaque")]
 pub(crate) mod backup;
 mod broker;

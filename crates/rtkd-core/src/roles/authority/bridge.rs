@@ -317,7 +317,7 @@ mod server {
                 done = &mut shutdown => break done.map_err(crate::Error::from),
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     if done.is_err() {
-                        tracing::warn!("bridge connection task failed");
+                        rtk_env::log::note!(Error, rtk_env::log::Step::Bridge, "a bridge's connection to the authority failed");
                     }
                 }
                 accepted = listener.accept(), if tasks.len() < 8 => {

@@ -9,6 +9,7 @@
 //! that asked for the ticket, and from the enrolling side back to the issuing device.
 
 use rtk_crypto::{X25519Public, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     EnrollmentAuthentication, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
     EnrollmentTicketId, EnrollmentToken, FirstDeviceCeremony, LinkApproval, RecoverySignerBinding,
@@ -999,7 +1000,14 @@ impl Endpoint {
             ctx.tx.put(kind::ENROLLMENT_TICKET, &id.0, &ticket)?;
             ctx.tx
                 .put(kind::TICKET_REDEEMED, &id.0, &(digest, approval.clone()))?;
-            tracing::info!(target: "rtk_sdk", %principal, "enrollment ticket redeemed");
+            note!(
+                Info,
+                Step::Enrollment,
+                "enrollment ticket redeemed",
+                principal,
+                device = presentation.certificate.statement.device,
+                reissue = reissue.is_some()
+            );
             Ok(approval)
         })
         .await

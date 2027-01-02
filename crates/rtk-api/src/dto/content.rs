@@ -459,6 +459,7 @@ pub enum ReportedMessage {
     /// The sender's signed header commits to exactly this content, and the broker's signed
     /// annotation sequenced that header (§9.4). Only the broker can also check its franking tag.
     Verified {
+        evidence: ReportEvidence,
         #[schemars(with = "Via<MessageRef>")]
         source: MessageRef,
         #[schemars(with = "Via<DeviceId>")]

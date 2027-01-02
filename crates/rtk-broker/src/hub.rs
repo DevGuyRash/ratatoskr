@@ -5,6 +5,7 @@
 //! (its subscription's flag) instead of growing a queue: it then catches up from the space log by
 //! cursor, so a lagging recipient never makes broker memory grow (§15.2).
 
+use rtk_env::log::{Step, note};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -387,7 +388,14 @@ impl Hub {
         let temporary = record.with_extension("partial");
         let written = crate::publish_bytes(&temporary, record, &snapshot).await;
         if let Err(error) = written {
-            tracing::warn!(%error, "the device-duplicate record was not written");
+            note!(
+                Error,
+                Step::Storage,
+                "the device-duplicate record was not written; a restart forgets which devices are refused",
+                devices = (snapshot.len() - Self::HEADER.len()) / 32,
+                os_error = error.raw_os_error().unwrap_or_default(),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     }
 
@@ -440,9 +448,14 @@ impl Hub {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(device);
-                tracing::warn!(
-                    ?device,
-                    "two live sessions present one device key; both closed"
+                note!(
+                    Refused,
+                    Step::Session,
+                    "two live sessions present one device key; both closed and the device refused",
+                    principal = device.0,
+                    device = device.1,
+                    sessions = others.len() + 1,
+                    outcome = Outcome::DeviceDuplicate
                 );
                 self.persist().await;
                 return Err(Outcome::DeviceDuplicate);
@@ -514,7 +527,13 @@ impl Hub {
         if let Some(live) = sessions.get(&device) {
             for link in live {
                 if link.tx.try_send(Live::Frame(frame.clone())).is_err() {
-                    tracing::debug!(?device, "session channel full; forwarded frame dropped");
+                    note!(
+                        Warn,
+                        Step::Delivery,
+                        "session channel full; forwarded frame dropped",
+                        principal = device.0,
+                        device = device.1
+                    );
                 }
             }
         }
@@ -535,6 +554,14 @@ impl Hub {
                 true
             }
             Err(_) => {
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "session channel full; session closed so that it resumes from its cursor",
+                    principal = device.0,
+                    device = device.1,
+                    outcome = Outcome::Overloaded
+                );
                 link.closer.close(Outcome::Overloaded);
                 false
             }

@@ -83,9 +83,11 @@ where
     {
         Ok(head) => {
             if own_tenure {
-                tracing::info!(
-                    generation = lease.generation.0,
-                    "authority journal accepted this server's generation"
+                note!(
+                    Info,
+                    Step::Journal,
+                    "authority journal accepted this server's generation",
+                    generation = lease.generation
                 );
             }
             Ok((lease, head))
@@ -746,7 +748,12 @@ where
         // An unscoped peer broadcast cannot speak for a space sequencer. Secret ends travel as
         // signed deliveries to that space's members. What follows it on the link still counts.
         RevocationTarget::Secret { .. } | RevocationTarget::SecretThrough { .. } => {
-            tracing::warn!("a peer broadcast the end of a secret; ignored");
+            note!(
+                Refused,
+                Step::Admission,
+                "a peer broadcast the end of a secret, which only that space's own server may tell; ignored",
+                outcome = Outcome::PolicyDenied
+            );
             return Ok(Foreign::Ignored);
         }
     };
@@ -811,7 +818,13 @@ where
         Err(error) => return Err(error),
     };
     if verified.principal_id != principal {
-        tracing::warn!(%principal, credential = %verified.principal_id, "a peer's revocation came with somebody else's credential; ignored");
+        note!(
+            Refused,
+            Step::Admission,
+            "a peer's revocation came with somebody else's credential; ignored",
+            principal,
+            credential = verified.principal_id
+        );
         return Ok(Foreign::Ignored);
     }
     Ok(Foreign::Proven)
@@ -875,7 +888,13 @@ where
     if confirm && let Some(federation) = &shared.federation {
         federation.confirmed_revocation();
     }
-    tracing::info!("a peer's revocation applied and enforced");
+    note!(
+        Info,
+        Step::Admission,
+        "a peer's revocation applied and enforced",
+        principal = entry.credential.statement.principal_id,
+        advanced = confirm
+    );
     Ok(true)
 }
 

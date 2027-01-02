@@ -3,6 +3,7 @@
 use crate::{BrokerClient, Endpoint, Result, SdkError, WssConnector};
 use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -15,16 +16,28 @@ fn domain(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
 }
 
-/// A refusal of what the owner configured, with its reason in the log: the outcome alone does
-/// not say which setting is wrong.
+/// A refusal of what the owner configured, said in the log: the outcome alone goes to the caller.
+#[track_caller]
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    // Shown without `RUST_LOG` too: the caller gets the outcome only.
-    tracing::error!(target: "rtk_service", %error, "the local broker does not start");
+    note!(
+        Error,
+        Step::Broker,
+        "the local broker does not start",
+        outcome = error.outcome(),
+        development_detail = rtk_env::log::causes(&error)
+    );
     domain(error)
 }
 
+#[track_caller]
 fn io(error: std::io::Error) -> SdkError {
-    let _ = error;
+    note!(
+        Error,
+        Step::Storage,
+        "a file of the local broker is not usable",
+        os_error = error.raw_os_error().unwrap_or_default(),
+        development_detail = rtk_env::log::causes(&error)
+    );
     Outcome::TargetUnavailable.into()
 }
 

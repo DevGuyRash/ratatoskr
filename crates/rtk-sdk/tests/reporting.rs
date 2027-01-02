@@ -1,6 +1,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/world.rs"]
+mod world;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
@@ -620,4 +622,60 @@ async fn report_discloses_the_exact_key_on_postgresql() {
         };
         reporting(&pki, &broker, Some((&clock, expire_first))).await;
     }
+}
+
+/// PRD §§9.4, 18.1. Device numbers belong to a principal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moderator_leaves_another_members_device_number_behind() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    world.pki.same_number = Some(*world.alice.device.as_bytes());
+    let (bob, client) = world::second_member(&world, space, 6403).await;
+    assert_eq!(world.alice.device, bob.device);
+    assert_ne!(world.alice.principal, bob.principal);
+    let alice = &world.alice.endpoint;
+    for (endpoint, session) in [(alice, &world.client), (&bob.endpoint, &client)] {
+        let id = endpoint
+            .offer_reports(
+                space,
+                false,
+                DurationMs::from_days(1),
+                world.pki.now().saturating_add(DurationMs::from_days(2)),
+                "no onward disclosure".into(),
+            )
+            .await
+            .unwrap();
+        session.wait_accepted(id, WAIT).await.unwrap();
+    }
+    eventually(alice, || async {
+        alice.report_offers(space).await.unwrap().len() == 2
+    })
+    .await;
+    let id = alice
+        .declare_moderator(space, Some(bob.principal))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice
+            .report_recipient(space)
+            .await
+            .unwrap()
+            .is_some_and(|r| r.principal == bob.principal)
+    })
+    .await;
+    let id = alice
+        .remove_member_device(space, bob.principal, bob.device)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.report_recipient(space).await.unwrap().is_none()
+    })
+    .await;
+    let remaining = alice.report_offers(space).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].principal, world.alice.principal);
+    client.stop().await.unwrap();
+    world::shutdown(world).await;
 }

@@ -87,7 +87,12 @@ enum Ask {
     /// Whether the starter is there.
     Pulse,
     /// No run data goes to the session for an administrator-listed agent.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     CheckAbsent(PrincipalId, Option<String>),
     Start(Box<Order>),
     Stop(ActivationId),
@@ -152,7 +157,12 @@ pub struct Starter {
     /// Whether each agent has a container of its own.
     containers: bool,
     links: tokio::sync::watch::Sender<BTreeMap<Whom, Link>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     programs: Option<std::result::Result<Programs, String>>,
 }
 
@@ -175,7 +185,12 @@ impl Starter {
         Ok(Arc::new(Self {
             listener: PeerListener::bind_for(socket, &[account]).await?,
             containers,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             programs: (!containers && socket == Service::Endpoint.starter_socket())
                 .then(Programs::installed),
             links: tokio::sync::watch::Sender::default(),
@@ -341,7 +356,12 @@ pub struct Reach {
     starter: Arc<Starter>,
     whom: Whom,
     // Once a collision is reported, disconnecting the session cannot clear it.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     conflict: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Reach {
@@ -350,7 +370,12 @@ impl Reach {
         Self {
             starter,
             whom: None,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             conflict: Default::default(),
         }
     }
@@ -358,7 +383,12 @@ impl Reach {
         Self {
             starter: self.starter.clone(),
             whom: self.starter.containers.then_some(agent),
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             conflict: Default::default(),
         }
     }
@@ -376,12 +406,22 @@ impl Reach {
             link: Arc::downgrade(self.starter.links.borrow().get(&self.whom)?),
         })
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(super) fn installed(&self) -> bool {
         self.starter.programs.is_some()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(super) fn current(&self) -> bool {
         self.starter
             .programs
@@ -389,7 +429,12 @@ impl Reach {
             .is_none_or(|held| held.is_ok() && *held == Programs::installed())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(super) fn configure(
         &self,
         agent: PrincipalId,
@@ -410,18 +455,33 @@ impl Reach {
             || config.terminal.is_some()
             || config.file_drop.is_some()
             || config.workspace.is_some()
-            || !Path::new(program.command.program()).is_absolute()
+            // Everywhere a path of the system it runs in, which is not always this one.
+            || !program.command.program().starts_with('/')
         {
             return Err("an administrator-listed agent needs an absolute command, confinement and only the listed workspace; no terminal, file drop or inherited variables".into());
         }
-        Service::Endpoint.check_agent_workspace(&program.workspace)
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        program
+            .workspace
+            .as_deref()
+            .ok_or_else(|| Error::malformed("agent workspace"))
+            .and_then(|workspace| Service::Endpoint.check_agent_workspace(workspace))
             .map_err(|_| "the administrator must give this agent a separate private workspace owned by the endpoint service".to_owned())?;
+        #[cfg(any(target_os = "macos", windows))]
+        if program.workspace.is_some() {
+            return Err("an administrator-listed agent runs in a virtual machine that sees no folder of this computer; leave its workspace out".into());
+        }
         config.command = Some(program.command.clone());
-        config.workspace = Some(program.workspace.clone());
+        config.workspace.clone_from(&program.workspace);
         Ok(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(super) async fn check_absent(
         &self,
         principal: PrincipalId,
@@ -511,7 +571,8 @@ impl Reach {
 #[serde(deny_unknown_fields)]
 struct Program {
     command: ActivationCommand,
-    workspace: PathBuf,
+    /// Only an agent that the installation itself starts in a virtual machine has none.
+    workspace: Option<PathBuf>,
     /// As in a user install's `daemon.toml`: confined unless the operator says otherwise.
     #[serde(default = "crate::config::confined")]
     confined: bool,
@@ -541,12 +602,24 @@ impl Programs {
         Self::read(path)?
             .ok_or_else(|| format!("{shown} does not exist; it says what a wake starts"))
     }
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     fn installed() -> std::result::Result<Self, String> {
         Service::Endpoint
             .agent_programs()
             .map_err(|_| {
-                "agents-endpoint.toml must be a readable file controlled by root alone".to_owned()
+                format!(
+                    "agents-endpoint.toml must be a readable file controlled by {} alone",
+                    if cfg!(windows) {
+                        "the administrators"
+                    } else {
+                        "root"
+                    }
+                )
             })?
             .map(|bytes| Self::parse(&bytes).map_err(|_| "invalid agents-endpoint.toml".to_owned()))
             .unwrap_or_else(|| Ok(Self::default()))
@@ -638,10 +711,13 @@ impl Place {
                 };
                 format!("{} has no {table}", self.programs.display())
             })?;
+        let Some(workspace) = program.workspace else {
+            return Err(format!("{}: missing workspace", self.programs.display()));
+        };
         #[cfg(target_os = "linux")]
         if self.container {
             use crate::service::container::{WORKSPACE, agent_apart};
-            if !program.confined || program.workspace != Path::new(WORKSPACE) {
+            if !program.confined || workspace != Path::new(WORKSPACE) {
                 return Err(format!(
                     "{}: in a container of its own an agent is always confined and works in {WORKSPACE}",
                     self.programs.display()
@@ -650,7 +726,7 @@ impl Place {
             agent_apart(&order.kept_volumes)
                 .map_err(|error| error.context().unwrap_or("this container").to_owned())?;
         }
-        crate::config::check_agent_directory(&program.workspace)
+        crate::config::check_agent_directory(&workspace)
             .and_then(|()| crate::config::check_pass_environment(&program.pass_environment))
             .map_err(|error| format!("{}: {error}", self.programs.display()))?;
         // From in there a confined agent could write what the next wake starts, unconfined. The
@@ -663,7 +739,7 @@ impl Place {
             ]
             .into_iter()
             .flatten()
-            .any(|own| overlaps(&program.workspace, own))
+            .any(|own| overlaps(&workspace, own))
         {
             return Err("its workspace holds the starter's own files".into());
         }
@@ -675,7 +751,7 @@ impl Place {
             .push(("RTK_SERVER_UID".into(), self.service.to_string()));
         let settings = RunSettings {
             command: program.command,
-            workspace: program.workspace,
+            workspace: Some(workspace),
             confined: program.confined,
             limit_ms: order.limit_ms,
             environment,
@@ -715,7 +791,7 @@ impl Runs<'_> {
     fn answer(&mut self, ask: Ask) -> Answer {
         match ask {
             Ask::Pulse => Answer::Done,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))]
             Ask::CheckAbsent(agent, name) => {
                 match Programs::read(&self.place.programs) {
                     Ok(Some(programs)) if programs.of(agent, name.as_deref()).is_some() =>

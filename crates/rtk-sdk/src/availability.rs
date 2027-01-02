@@ -8,6 +8,7 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
+use rtk_env::log::{Step, note};
 use rtk_proto::{ControlPayload, Payload, Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -187,7 +188,13 @@ pub(crate) fn receive(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()>
     for declaration in declarations {
         // One that does not hold up is left out; it says nothing about the others.
         if let Err(outcome) = crate::receive::verdict(keep(ctx, space, declaration))? {
-            tracing::debug!(target: "rtk_sdk", %outcome, "a member's availability was not kept");
+            note!(
+                Refused,
+                Step::Message,
+                "a member's availability was not kept",
+                space,
+                outcome
+            );
         }
     }
     Ok(())

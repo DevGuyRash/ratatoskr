@@ -207,7 +207,19 @@ pub(crate) async fn confirm_by_key(
     if !recovery && let Some(who) = decision.as_ref().and_then(decided_elsewhere) {
         return Err(crate::Error::refused(Outcome::SeparationRequired, who));
     }
-    let (_, digest) = crate::security_key::rendered(proposal)?;
+    if touched.secret_grants.len() > crate::ops::secret::MAX_GRANTS {
+        return Err(crate::Error::malformed("secret controller grant bounds"));
+    }
+    let grants = touched
+        .secret_grants
+        .iter()
+        .map(|grant| {
+            grant
+                .decode()
+                .map_err(|_| crate::Error::malformed("controller grant"))
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+    let (_, digest) = crate::security_key::rendered(proposal, &grants)?;
     if !decline
         && (recovery
             || matches!(

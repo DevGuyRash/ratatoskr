@@ -1,8 +1,8 @@
 //! Reporting a message to a space's moderator, and receiving reports (PRD §9.4).
 use super::*;
 use rtk_api::dto::{
-    MessageRequest, Page, ReportPreserved, ReportRecipientView, ReportSummary, ReportView,
-    ReportedMessageView, ReportingState, ReportingView,
+    Page, ReportPreserved, ReportRecipientView, ReportSummary, ReportView, ReportedMessageView,
+    ReportingState, ReportingView,
 };
 use rtk_sdk::{EncryptedReport, ReportDraft, ReportPlan};
 use rtk_types::{DurationMs, MessageRef, PrincipalId};
@@ -124,10 +124,32 @@ pub(super) async fn dispatch(
             let page: Page<ReportSummary> = super::thread::page(reports, &input)?;
             crate::api::completed(operation, page)
         }
-        (OperationId::ReportRead, Request::ReportRead(input)) => crate::api::completed(
-            operation,
-            read(endpoint, runtime.sequencer().await?, input).await?,
-        ),
+        (OperationId::ReportRead, Request::ReportRead(input)) => {
+            let space = input.message.space;
+            let report = if endpoint
+                .retired_destination(space)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                // A new space cannot answer for the retired space's reports.
+                endpoint.read_report(input.message).await
+            } else {
+                runtime
+                    .sequencer_for(space)
+                    .await?
+                    .read_report(input.message)
+                    .await
+            }
+            .map_err(domain)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Client,
+                "checked the evidence for a report",
+                space
+            );
+            crate::api::completed(operation, read(endpoint, report)?)
+        }
         _ => Err(Error::malformed("report operation mismatch")),
     }
 }
@@ -155,12 +177,7 @@ fn summary(entry: &rtk_sdk::HistoryEntry) -> ReportSummary {
     }
 }
 
-async fn read(
-    endpoint: &rtk_sdk::Endpoint,
-    client: Arc<rtk_sdk::BrokerClient>,
-    input: MessageRequest,
-) -> Result<ReportView> {
-    let report = client.read_report(input.message).await.map_err(domain)?;
+fn read(endpoint: &rtk_sdk::Endpoint, report: rtk_sdk::ReceivedReport) -> Result<ReportView> {
     let messages = report
         .items
         .into_iter()
@@ -169,6 +186,7 @@ async fn read(
                 message: item.message,
                 context: item.context,
                 verified: false,
+                evidence: None,
                 sender_device: None,
                 content: None,
                 use_policy: None,
@@ -177,6 +195,7 @@ async fn read(
             match item.verified {
                 Ok(proved) => {
                     view.verified = true;
+                    view.evidence = Some(proved.evidence);
                     view.use_policy = proved.use_policy;
                     view.sender_device = Some(proved.sender_device);
                     view.content = proved

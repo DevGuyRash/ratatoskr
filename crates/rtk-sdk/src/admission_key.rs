@@ -3,6 +3,7 @@
 use crate::endpoint::Ctx;
 use crate::{Endpoint, OutboxId, Result, SdkError};
 use rtk_crypto::{HpkeEnvelope, KeyClass, StatementClass, X25519Public, X25519Secret};
+use rtk_env::log::{self, note};
 use rtk_proto::{ControlPayload, Payload, Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, Generation, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -706,10 +707,12 @@ impl Endpoint {
         let mut failure = None;
         for space in self.spaces().await? {
             if let Err(error) = self.maintain_admission_key(client, space).await {
-                tracing::warn!(
-                    target: "rtk_sdk",
-                    outcome = %rtk_types::HasOutcome::outcome(&error),
-                    "admission key maintenance deferred"
+                note!(
+                    Warn,
+                    log::Step::Admission,
+                    "admission key maintenance of a space deferred to the next pass",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
                 );
                 failure.get_or_insert(error);
             }

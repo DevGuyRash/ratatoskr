@@ -405,7 +405,9 @@ fn directory(path: &Path, others: &[(&str, Right)]) -> Result<()> {
                 .iter()
                 .find(|(_, right)| *right == Right::Change)
                 .map(|(account, _)| *account);
-            acl::check_directory(path, writer)
+            acl::check_directory(path, writer)?;
+            // Refresh the package half on upgrade, after checking ownership.
+            acl::administer(path, others)
         }
         Err(e) => Err(e.into()),
     }

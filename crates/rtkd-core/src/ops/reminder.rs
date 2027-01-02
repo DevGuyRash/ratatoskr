@@ -1,6 +1,7 @@
 //! Endpoint-local reminders (PRD §6.10): set and listed here, fired by the daemon's upkeep task
 //! on the device that set them, never on another.
 use super::*;
+use rtk_env::log::{Step, note};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -75,7 +76,13 @@ impl DispatchContext {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(outcome = %error.outcome(), "device reminders deferred");
+                        note!(
+                            Warn,
+                            Step::Reminders,
+                            "device reminders deferred",
+                            retry = Duration::from_secs(5),
+                            outcome = error.outcome()
+                        );
                         wait = wait.min(Duration::from_secs(5));
                     }
                 }

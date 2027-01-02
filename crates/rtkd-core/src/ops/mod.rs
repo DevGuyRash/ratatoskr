@@ -146,9 +146,19 @@ impl DispatchContext {
 
     /// A program that the launcher does not confine acts here as the agent `who`.
     pub(crate) fn unconfined_agent(&self, principal: rtk_types::PrincipalId, who: &str) {
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         self.lifecycle.adapters.outside(principal);
-        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let _ = principal;
         #[cfg(any(
             target_os = "linux",

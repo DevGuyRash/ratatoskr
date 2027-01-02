@@ -4226,3 +4226,124 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
         daemon.stop().await;
     }
 }
+
+#[path = "support/security_key.rs"]
+mod security_key;
+
+/// §§4.2, 20.1. Use the real CLI, the daemon's owner route and the
+/// provisioned authority. A valid touch alone cannot admit the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_security_key_approves_a_device_code_only_in_a_separated_session() {
+    use rtk_crypto::{KeyClass, SigningKey, X25519Public};
+    use rtkd_core::endpoint::EndpointRuntime;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::Arc,
+    };
+    let mut org = Org::new();
+    let (provision, kt) = org.enrollment_broker();
+    let service = start_enrollment_host(&org).await;
+    let machine = || {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("remote-broker.rce");
+        std::fs::write(file, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+        let file = state.path().join("kt-trust.rce");
+        std::fs::write(file, rtk_codec::to_vec(&kt).unwrap()).unwrap();
+        state
+    };
+    let creator = machine();
+    let human = enroll_approver(&mut org, &service, creator.path()).await;
+    support::keep_controllers(creator.path(), &human);
+    let runtime = Arc::new(EndpointRuntime::open(creator.path()).await.unwrap());
+    runtime
+        .start_remote_broker(&provision.endpoint)
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let local = api::Api::start(creator.path(), runtime.clone()).await;
+    let key = security_key::SigningKey::new(creator.path().join("key"));
+    let with_key = |args: &[&str], code: &str| {
+        let mut child = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+            .env_clear()
+            .current_dir(creator.path())
+            .env("PATH", key.path())
+            .env("RTK_API_SOCKET", creator.path().join("api.sock"))
+            .env("RTK_API_TOKEN", local.owner.as_str())
+            .args(["--json", "enroll", "--security-key"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if !code.is_empty() {
+            writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["reply"].clone()
+    };
+    let enrolled = with_key(&[], "");
+    assert_eq!(enrolled["status"], "completed", "{enrolled}");
+    let agent_state = machine();
+    let agent = Daemon::start(agent_state.path()).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let start = ask(&agent, workspace.path(), &["enroll", "--device-code"]);
+    let pending = &start["result"]["pending_device_code"];
+    let ticket = pending["ticket"].as_str().unwrap();
+    let code = start["result"]["code"].as_str().unwrap();
+    let controllers = org.controllers();
+    let mut plan = org.agent_plan(5, controllers);
+    plan.principal = serde_json::from_value(pending["principal"].clone()).unwrap();
+    let selection = serde_json::json!({"device":start["result"]["device"],"plan":plan}).to_string();
+    let args = ["--approve-device-code", ticket, "--args", &selection];
+    let before = key.touches();
+    let refused = with_key(&args, code);
+    assert_eq!(refused["outcome"], "separation-required", "{refused}");
+    assert_eq!(key.touches(), before);
+    let signer = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Device);
+    let custodian = X25519Public::from_bytes([84; 32]);
+    let endpoint = runtime.endpoint();
+    endpoint
+        .certify_custodian(
+            custodian,
+            signer.verifying_key(),
+            Vec::new(),
+            rtk_types::CustodianClass::Sc2,
+            [9; 32],
+        )
+        .await
+        .unwrap();
+    endpoint
+        .state_agents_apart(Some(
+            Signed::sign(rtk_identity::AgentsApart { custodian }, &signer).unwrap(),
+        ))
+        .await
+        .unwrap();
+    wait_for(|| async {
+        rtkd_core::identity::maintain(&runtime).await.ok()?;
+        let entry = org.kt_entry(&service, human.principal).await?;
+        (entry
+            .attributes
+            .contains(&rtk_kt::KtAttribute::TouchDevice(human.device))
+            && entry
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute, rtk_kt::KtAttribute::ExternalKeyRole(_))))
+        .then_some(())
+    })
+    .await;
+    let approved = with_key(&args, code);
+    assert_eq!(approved["status"], "completed", "{approved}");
+    assert_eq!(key.touches(), before + 1);
+    let installed = ask(
+        &agent,
+        workspace.path(),
+        &["enroll", "--poll-device-code", ticket],
+    );
+    assert!(installed["result"]["credential"].is_string(), "{installed}");
+    agent.stop().await;
+    local.close().await;
+    service.stop().await;
+}

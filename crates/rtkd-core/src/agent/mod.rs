@@ -12,7 +12,12 @@
 //! system install an administrator can name confined programs. Other agents use the [`starter`].
 pub(crate) mod briefing;
 mod file_drop;
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 mod installed;
 pub mod keeper;
 #[cfg(any(
@@ -65,17 +70,32 @@ const MAX_WAKES: usize = 64;
 #[derive(Default)]
 pub struct Adapters {
     views: Mutex<BTreeMap<PrincipalId, dto::AdapterView>>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     installed: installed::Installed,
 }
 
 impl Adapters {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) async fn confines(&self, runtime: &EndpointRuntime) -> bool {
         self.installed.confines(runtime).await
     }
 
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn outside(&self, principal: PrincipalId) {
         self.installed.outside(principal);
     }
@@ -279,7 +299,12 @@ struct Agent {
     config: AgentConfig,
     host: Host,
     /// Retained for list checks even when the installation supplies its own keeper.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     installation: Option<starter::Reach>,
     /// What its user calls it; `None` is the installation's own agent.
     #[cfg_attr(
@@ -298,7 +323,12 @@ impl Agent {
     fn startable(&self, adapters: &Adapters) -> bool {
         match &self.host {
             Host::Here => {
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 if self.installation.is_some() {
                     adapters.update(self.runtime.principal(), |view| {
                         view.wake_tier = WakeTier::D;
@@ -330,7 +360,12 @@ impl Agent {
     /// Wait until something can start the agent; `false` when the daemon stops first.
     async fn until_startable(&self, adapters: &Adapters, stop: &CancellationToken) -> bool {
         loop {
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if self.installation.is_some()
                 && let Err(reason) = self.check_list().await
             {
@@ -385,7 +420,12 @@ impl AgentWorker {
             windows
         ))]
         if let Host::Session(reach) = &host {
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             context
                 .lifecycle
                 .adapters
@@ -435,7 +475,12 @@ impl AgentWorker {
                 config,
                 host,
                 name,
-                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
                 installation: None,
             };
             let obstacle = if !agent.host.is_here() {
@@ -460,7 +505,12 @@ impl AgentWorker {
                     )
                 })
             };
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             let (agent, obstacle) = agent.configured(obstacle);
             worker.add(&context, agent, obstacle, &slots);
         }
@@ -917,7 +967,12 @@ async fn run_once(
             activation.needs_controller = None;
         }
     });
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     adapters.installed.forget(principal);
     let (observed, class) = tokio::sync::watch::channel(None);
     let token = context
@@ -934,7 +989,12 @@ async fn run_once(
     let id = token.id();
     let end = launch_and_wait(context, agent, stop, run, &wakes, token, observed).await;
     context.agents.withdraw_run(&context.tokens, id).await;
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if !end
         .as_ref()
         .is_ok_and(|end| !end.fault && end.run.is_some())
@@ -1234,7 +1294,12 @@ async fn launch_and_wait(
         return Err(domain(error));
     }
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if let Err(reason) = agent.check_list().await {
         note!(
             Refused,
@@ -1276,7 +1341,12 @@ async fn launch_and_wait(
         if class.is_none()
             && let Some(real) = process.class()
         {
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             let real = if agent.installation.is_some()
                 && agent.host.is_here()
                 && real.enforcement == EnforcementClass::X2
@@ -1289,7 +1359,12 @@ async fn launch_and_wait(
                 real
             };
             class = Some(real);
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if real.enforcement == EnforcementClass::X2
                 && agent.config.file_drop.is_none()
                 && agent.config.terminal.is_none()
@@ -1366,14 +1441,20 @@ async fn settings(
     token: &rtk_ipc::ClientToken,
 ) -> Result<RunSettings> {
     let config = &agent.config;
-    let (Some(command), Some(workspace)) = (&config.command, &config.workspace) else {
+    let Some(command) = &config.command else {
         return Err(Error::malformed("agent command"));
     };
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    let workspace = config.workspace.clone();
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if agent.installation.is_some() {
         return Ok(RunSettings {
             command: command.clone(),
-            workspace: workspace.clone(),
+            workspace,
             confined: true,
             limit_ms: config.run_limit.as_millis(),
             environment: Environment(vec![
@@ -1395,7 +1476,7 @@ async fn settings(
     }
     Ok(RunSettings {
         command: command.clone(),
-        workspace: workspace.clone(),
+        workspace,
         confined: config.confined,
         limit_ms: config.run_limit.as_millis(),
         environment: launch_environment(

@@ -216,6 +216,11 @@ pub(crate) enum Decision {
         devices: Vec<String>,
         decline: bool,
     },
+    DeviceCode {
+        devices: Vec<String>,
+        ticket: String,
+        selection: serde_json::Value,
+    },
     /// Which security keys decide (`rtk enroll --security-key`).
     Keys {
         devices: Vec<String>,
@@ -272,6 +277,17 @@ pub(crate) async fn decide(
                     }
                 }
             })
+            .await
+        }
+        Decision::DeviceCode {
+            devices,
+            ticket,
+            selection,
+        } => {
+            by_key(
+                rtk_api::OperationId::Enroll,
+                rtkd_core::api::approve_by_key(socket, uid, &token, &devices, &ticket, selection),
+            )
             .await
         }
         Decision::Keys { devices, lost } => {

@@ -759,6 +759,24 @@ impl SystemInstaller {
             drop(channel);
             return hand_over(root, program, digest, lock);
         }
+        #[cfg(target_os = "macos")]
+        let plan = {
+            // The program that runs is the accepted one, so what it carries is too.
+            let mut plan = plan;
+            for &service in &services {
+                for (name, bytes) in super::app_sandbox::starters(service)? {
+                    plan.insert(
+                        service.directory().join(name),
+                        Put {
+                            bytes: Some(bytes.to_vec()),
+                            mode: 0o755,
+                            service: Some(service),
+                        },
+                    );
+                }
+            }
+            plan
+        };
         let mut receipt = Receipt::new(operator, signers);
         receipt.container = self.container;
         receipt.person = person;
@@ -1009,6 +1027,10 @@ impl SystemInstaller {
             Error::refused(Outcome::Failed, "installation interrupted after its files")
         })?;
         manager::prepare_accounts(root, services)?;
+        #[cfg(target_os = "macos")]
+        for &service in services {
+            super::app_sandbox::prepare(service)?;
+        }
         if self.container {
             #[cfg(target_os = "linux")]
             super::container::leave_unnamed(root)?;
@@ -1022,7 +1044,7 @@ impl SystemInstaller {
 }
 
 /// The accounts of `service` and its custodian, each with its private directory.
-fn accounts(service: Service) -> [(String, PathBuf); 2] {
+pub(super) fn accounts(service: Service) -> [(String, PathBuf); 2] {
     [
         (service.user(), service.state()),
         (service.custody_account(), service.custody_root()),

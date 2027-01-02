@@ -122,6 +122,14 @@ fn replay(record: &TraceRecord, wakes: &mut BTreeMap<SpaceId, Wakes>) -> Result<
             return rtk_sdk::controller_trace::replay(bytes, LIMITS, at)
                 .map_err(|_| Error::Malformed);
         }
+        rtk_authority::CONTROLLER_MACHINE => {
+            return rtk_authority::replay_controllers(bytes, LIMITS, at, |entries, context, at| {
+                rtk_sdk::replay_authority(entries, context, at).map_err(|error| {
+                    rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error))
+                })
+            })
+            .map_err(|_| Error::Malformed);
+        }
         rtk_broker::identity_trace::MACHINE => {
             return Ok(rtk_broker::identity_trace::replay(bytes, LIMITS, at)?);
         }

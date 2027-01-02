@@ -16,6 +16,7 @@ use crate::envelope::{PolicyBundle, reseal};
 use crate::error::{Error, Result};
 use crate::protocol::CustodianIdentity;
 use rtk_crypto::{VerifyingKey, X25519Public};
+use rtk_env::log::{Step, note};
 use rtk_proto::{CustodianKeyCertificate, Signed};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
@@ -357,12 +358,19 @@ impl Custodian {
         keys.adopt(recipient);
         // The new key is in force. The next start destroys what the key store kept of the old one.
         if let Err(error) = keys.destroy_replaced(self.key_store()) {
-            tracing::warn!(outcome = %error.outcome, "replaced custodian key not destroyed");
+            note!(
+                Warn,
+                Step::Custodian,
+                "replaced custodian key not destroyed; the next start tries again",
+                outcome = error.outcome
+            );
         }
-        tracing::info!(
+        note!(
+            Info,
+            Step::Custodian,
+            "custodian key rotated",
             held = count,
-            pending = staged_count,
-            "custodian key rotated"
+            pending = staged_count
         );
         Ok(self.identity())
     }

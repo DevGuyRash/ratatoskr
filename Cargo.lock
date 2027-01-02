@@ -6234,7 +6234,6 @@ dependencies = [
  "tokio-postgres",
  "tokio-rustls",
  "tokio-tungstenite",
- "tracing",
  "url",
  "zeroize",
 ]
@@ -6264,6 +6263,7 @@ dependencies = [
  "rtk-delivery",
  "rtk-env",
  "rtk-identity",
+ "rtk-ipc",
  "rtk-kt",
  "rtk-labels",
  "rtk-links",
@@ -6422,6 +6422,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "url",
+ "win-custody",
  "windows-dpapi",
  "windows-permissions",
  "windows-registry",
@@ -6828,6 +6829,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rtk-crypto",
  "rtk-types",
+ "sha1",
  "sha2 0.11.3",
  "subtle",
  "tempfile",
@@ -7010,7 +7012,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
- "tracing",
  "url",
  "webpki-roots",
  "x509-parser",
@@ -7119,7 +7120,6 @@ dependencies = [
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -7425,6 +7425,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "win-custody",
  "windows-permissions",
  "windows-registry",
  "windows-service",
@@ -10131,6 +10132,15 @@ name = "wildmatch"
 version = "2.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f18219fbd41a807dec044965d4106bb4fdb1d3a4b70aac4e5510aacc80a9f140"
+
+[[package]]
+name = "win-custody"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfa7047ab48b00da23546f909c4572feb8224775afba7ed14570b0c5503f1b9d"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "winapi"

@@ -157,6 +157,30 @@ impl Endpoint {
         })
         .await
     }
+    /// Each additional passkey signing a grant needs its own live role (§4.11).
+    /// The confirming device and session are checked by secret_activating_device.
+    pub async fn secret_grant_key(&self, key: rtk_proto::KeyMaterial) -> Result<()> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let mut bindings = crate::identity_bindings::live(ctx, principal)?;
+            bindings.retain(|binding| binding.revocation().is_none());
+            if !rtk_identity::external_binding_is_live(
+                principal,
+                &key,
+                &bindings,
+                ctx.now,
+                ctx.now.into(),
+                crate::facts::marks(ctx.tx)?
+                    .kt_at
+                    .unwrap_or(Timestamp::from_millis(0)),
+                ctx.bounds()?.kt_max_staleness(),
+            )? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(())
+        })
+        .await
+    }
     /// The identifiers revoked among those a received secret descends from: a creator or relayer
     /// whose identity ended, and a creating device that is no longer its principal's (§4.7). What
     /// this endpoint's identity journals say decides; of a principal it holds nothing about, KT
@@ -225,7 +249,7 @@ impl Endpoint {
         creator: PrincipalId,
         confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         source: Option<&crate::KtSource>,
-    ) -> Result<(VerifyingKey, rtk_proto::ControllerSet)> {
+    ) -> Result<(VerifyingKey, rtk_kt::KtEntry)> {
         let entry = self.proven_kt_entry(creator, source).await?;
         let device = confirmation.statement.device;
         let key = entry
@@ -256,10 +280,7 @@ impl Endpoint {
                 return Err(Outcome::CeremonyRequired.into());
             }
         }
-        let controllers = entry
-            .controller_set
-            .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
-        Ok((key, controllers))
+        Ok((key, entry))
     }
     /// The pinned key the space sequencer signs delivery annotations with: what a custodian
     /// verifies a sequenced budget's spend-register prefix under (§6.13, §7.11).

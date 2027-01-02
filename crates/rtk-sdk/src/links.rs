@@ -18,6 +18,7 @@
 use crate::admission_key::Step;
 use crate::endpoint::Ctx;
 use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
+use rtk_env::log::{self, note};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
@@ -2799,7 +2800,13 @@ impl BrokerClient {
                 Ok(Some(Some(cause))) => cause,
                 Ok(_) => continue,
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "link check deferred");
+                    note!(
+                        Warn,
+                        log::Step::Policy,
+                        "whether a link may still be served was not checked; asked again next pass",
+                        space = d.space,
+                        outcome = error.outcome()
+                    );
                     continue;
                 }
             };
@@ -2843,7 +2850,13 @@ impl BrokerClient {
                         .await?;
                 }
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "link invalidation deferred");
+                    note!(
+                        Warn,
+                        log::Step::Policy,
+                        "a link that has to end is still served; tried again next pass",
+                        space = d.space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

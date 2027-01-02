@@ -199,6 +199,12 @@ Two of three is the default of the PRD (§3.9). `rtkd release channel` refuses f
 
 macOS and Windows warn about programs, or stop them, that no publisher known to them signed. One person holds each certificate, so the other signers have to check what comes back. Signing changes a program's bytes: sign first, and then prove, record and log exactly those.
 
+**The services of a macOS system install** run in the App Sandbox only if `rtkd` was built with [signed starters](notes/service-confinement.md#macos). They come before the release is built, and change only when their entitlements do:
+
+1. The holder of the certificate runs `packaging/macos/sign-services.sh "Developer ID Application: NAME" release/macos-services/aarch64`, and with `x86_64` on an Intel Mac, and hands the directory to the other signers.
+2. Each other signer makes the same with `-` for the name in another directory, removes the signatures from copies of both and compares them, as below. They also read each one's entitlements: `codesign --display --entitlements - FILE`.
+3. The directory goes into the tree that is tagged. Every `rtkd` built from it then has the same starters in it, so the builds can still be compared. Without the directory the services are installed unconfined and say so.
+
 On macOS, with the two Developer ID certificates and a key for the notary service stored as the profile `notary` (`xcrun notarytool store-credentials`):
 
 ```sh

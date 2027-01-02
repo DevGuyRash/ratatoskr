@@ -546,6 +546,7 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
         good,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space: good,
                 after: 0,
                 nonce: [0; 32],
@@ -577,6 +578,7 @@ async fn native_burn_sync_continues_after_a_space_error_and_advances_past_proofl
         good,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space: good,
                 after: 0,
                 nonce: [0; 32],
@@ -721,6 +723,7 @@ async fn native_burn_head_forks_stop_only_the_affected_space_and_survive_restart
             space,
             Ok(rtk_broker::burn_feed::Page {
                 query: rtk_broker::burn_feed::Query {
+                    witnessed: None,
                     space,
                     after: 0,
                     nonce: [0; 32],
@@ -1318,6 +1321,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
     .unwrap();
     let mut page = rtk_broker::burn_feed::Page {
         query: rtk_broker::burn_feed::Query {
+            witnessed: None,
             space,
             after: 0,
             nonce: [0; 32],
@@ -2085,6 +2089,7 @@ fn reduced_feed(
     };
     rtk_broker::burn_feed::Page {
         query: rtk_broker::burn_feed::Query {
+            witnessed: None,
             space,
             after: 0,
             nonce: [0; 32],

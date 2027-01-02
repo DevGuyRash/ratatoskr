@@ -13,7 +13,6 @@ use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorState
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{CapabilityId, DurationMs, Outcome, Timestamp};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -801,7 +800,7 @@ where
         // may have to stand by has no claim to the server's addresses before it leads.
         let listen = self.listen;
         let bind = async || {
-            TcpListener::bind(listen)
+            rtk_ipc::listen(listen)
                 .await
                 .map_err(|e| BrokerError::Config(format!("cannot listen on {listen}: {e}")))
         };
@@ -930,9 +929,7 @@ where
                 return Err(error);
             }
         };
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        let local_addr = listener.address;
         if let Some(interval) = shared.leases.renew_interval() {
             let (renewer, ends) = (shared.clone(), sessions.clone());
             shared.tracker.spawn(async move {

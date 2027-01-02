@@ -32,6 +32,17 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Why there is no cell, in the log and as this function's answer. Only for what fails before a
+/// value is delivered (rule 7).
+macro_rules! because {
+    ($level:ident, $why:literal) => {{
+        rtk_env::log::Context::cell_preparation().enter(|| {
+            rtk_env::log::note!($level, rtk_env::log::Step::CellPrepare, $why);
+        });
+        $why
+    }};
+}
+
 /// QEMU, the hypervisor's user-space half.
 const QEMU: &str = "/usr/bin/qemu-system-x86_64";
 /// Lists the cell init's shared libraries once, when the backend is set up.
@@ -74,18 +85,18 @@ impl Hypervisor {
         expected: Option<[u8; 32]>,
     ) -> Result<Self, &'static str> {
         if !cfg!(target_arch = "x86_64") {
-            return Err("T-CELL is built for x86-64 KVM hosts only");
+            return Err(because!(Info, "T-CELL is built for x86-64 KVM hosts only"));
         }
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/kvm")
-            .map_err(|_| "no usable /dev/kvm on this host")?;
+            .map_err(|_| because!(Info, "no usable /dev/kvm on this host"))?;
         if !Path::new(QEMU).is_file() {
-            return Err("QEMU is not installed");
+            return Err(because!(Info, "QEMU is not installed"));
         }
         let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map_err(|_| "the host kernel release is unknown")?;
+            .map_err(|_| because!(Info, "the host kernel release is unknown"))?;
         let release = release.trim();
         let kernel = [
             PathBuf::from(format!("/usr/lib/modules/{release}/vmlinuz")),
@@ -93,9 +104,9 @@ impl Hypervisor {
         ]
         .into_iter()
         .find(|path| std::fs::File::open(path).is_ok())
-        .ok_or("no readable kernel image for the cell")?;
+        .ok_or_else(|| because!(Info, "no readable kernel image for the cell"))?;
         if !init.is_file() {
-            return Err("the cell init is not installed");
+            return Err(because!(Info, "the cell init is not installed"));
         }
         let mut base = Cpio::default();
         for (path, mode) in [("dev", 0o040755), ("cell", 0o040755), (ROOT, 0o040755)] {
@@ -109,17 +120,22 @@ impl Hypervisor {
         // never replaces the init or a library the init loads.
         base.directory(&format!("{ROOT}/tmp"), 0o041777);
         base.device(&format!("{ROOT}/dev/null"), 1, 3);
-        let init_bytes = std::fs::read(init).map_err(|_| "the cell init is unreadable")?;
+        let init_bytes =
+            std::fs::read(init).map_err(|_| because!(Info, "the cell init is unreadable"))?;
         if expected.is_some_and(|digest| rtk_crypto::sha256(&init_bytes) != digest) {
-            return Err("the cell init is not its signed distribution's");
+            return Err(because!(
+                Info,
+                "the cell init is not its signed distribution's"
+            ));
         }
         base.file("init", 0o100755, &init_bytes);
         for library in libraries(init)? {
-            let bytes = std::fs::read(&library).map_err(|_| "a cell init library is unreadable")?;
+            let bytes = std::fs::read(&library)
+                .map_err(|_| because!(Info, "a cell init library is unreadable"))?;
             base.file(
                 library
                     .to_str()
-                    .ok_or("a cell init library path")?
+                    .ok_or_else(|| because!(Info, "a cell init library path"))?
                     .trim_start_matches('/'),
                 0o100755,
                 &bytes,
@@ -128,13 +144,13 @@ impl Hypervisor {
         // The physical core of the last CPU this process may run on is the cells', with every
         // hardware thread it has; E cells get the other cores.
         let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
-            .map_err(|_| "the cores this host allows are unknown")?;
+            .map_err(|_| because!(Info, "the cores this host allows are unknown"))?;
         let cpus: Vec<usize> = (0..nix::sched::CpuSet::count())
             .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false))
             .collect();
         let last = *cpus
             .last()
-            .ok_or("the cores this host allows are unknown")?;
+            .ok_or_else(|| because!(Info, "the cores this host allows are unknown"))?;
         let core = hardware_threads(last)?;
         if cpus.iter().all(|cpu| core.contains(cpu)) {
             return Err(
@@ -143,7 +159,9 @@ impl Hypervisor {
         }
         let mut threads = nix::sched::CpuSet::new();
         for cpu in cpus.iter().filter(|cpu| core.contains(cpu)) {
-            threads.set(*cpu).map_err(|_| "the cells' core")?;
+            threads
+                .set(*cpu)
+                .map_err(|_| because!(Info, "the cells' core"))?;
         }
         Ok(Self {
             kernel,
@@ -189,7 +207,7 @@ impl Hypervisor {
             owner.initramfs(&digest)
         })
         .await
-        .map_err(|_| "the cell image")
+        .map_err(|_| because!(Warn, "the cell image"))
         .flatten();
         let initramfs = before_delivery(span, initramfs)?;
         let span = begin(Step::CellStart);
@@ -250,21 +268,30 @@ impl Hypervisor {
                     let _runtime = runtime.enter();
                     let cell =
                         nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &threads)
-                            .map_err(|_| "the cells' core")
-                            .and_then(|()| command.spawn().map_err(|_| "the cell did not start"));
+                            .map_err(|_| because!(Warn, "the cells' core"))
+                            .and_then(|()| {
+                                command
+                                    .spawn()
+                                    .map_err(|_| because!(Warn, "the cell did not start"))
+                            });
                     let _ = spawned.send(cell);
                 })
-                .map_err(|_| "the cell did not start")?;
-            started.await.map_err(|_| "the cell did not start")?
+                .map_err(|_| because!(Warn, "the cell did not start"))?;
+            started
+                .await
+                .map_err(|_| because!(Warn, "the cell did not start"))?
         };
         let mut cell = before_delivery(span, launch.await)?;
-        let output = cell.stdout.as_mut().ok_or("the cell channel")?;
+        let output = cell
+            .stdout
+            .as_mut()
+            .ok_or_else(|| because!(Warn, "the cell channel"))?;
         before_delivery(begin(Step::CellReady), expect(output, READY).await)?;
         // No value enters a machine any of whose threads may run off the cells' core.
         before_delivery(
             begin(Step::CellConfinement),
             cell.id()
-                .ok_or("the cell ended")
+                .ok_or_else(|| because!(Warn, "the cell ended"))
                 .and_then(|pid| confined(pid, &self.core)),
         )?;
         Ok(Guest {
@@ -279,9 +306,12 @@ impl Hypervisor {
     fn initramfs(&self, digest: &[u8; 32]) -> Result<tempfile::NamedTempFile, &'static str> {
         let directory = self.programs.join(data_encoding::HEXLOWER.encode(digest));
         let program = std::fs::read(directory.join("program"))
-            .map_err(|_| "the veiled program is not provisioned")?;
+            .map_err(|_| because!(Warn, "the veiled program is not provisioned"))?;
         if rtk_crypto::sha256(&program) != *digest {
-            return Err("the provisioned program is not the policy's");
+            return Err(because!(
+                Warn,
+                "the provisioned program is not the policy's"
+            ));
         }
         let mut cpio = Cpio {
             bytes: self.base.clone(),
@@ -292,22 +322,27 @@ impl Hypervisor {
         for entry in walk(&directory)? {
             let relative = entry
                 .strip_prefix(&directory)
-                .map_err(|_| "a veiled program path")?;
+                .map_err(|_| because!(Warn, "a veiled program path"))?;
             if relative == Path::new("program") {
                 continue;
             }
-            let bytes = std::fs::read(&entry).map_err(|_| "a veiled program file")?;
+            let bytes =
+                std::fs::read(&entry).map_err(|_| because!(Warn, "a veiled program file"))?;
             total = total.saturating_add(bytes.len() as u64);
             if total > MAX_PROGRAM_BYTES {
-                return Err("the veiled program is too large");
+                return Err(because!(Warn, "the veiled program is too large"));
             }
-            let relative = relative.to_str().ok_or("a veiled program path")?;
+            let relative = relative
+                .to_str()
+                .ok_or_else(|| because!(Warn, "a veiled program path"))?;
             cpio.file(&format!("{ROOT}/{relative}"), 0o100755, &bytes);
         }
         cpio.file(&format!("{ROOT}{PROGRAM}"), 0o100755, &program);
         let bytes = cpio.finish();
-        let mut file = tempfile::NamedTempFile::new().map_err(|_| "the cell initramfs")?;
-        std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
+        let mut file =
+            tempfile::NamedTempFile::new().map_err(|_| because!(Warn, "the cell initramfs"))?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .map_err(|_| because!(Warn, "the cell initramfs"))?;
         Ok(file)
     }
 }
@@ -415,25 +450,26 @@ fn cpu_list(text: &str) -> Option<Vec<usize>> {
 
 /// Whether every thread of process `pid` may run only on hardware threads of `core`.
 fn confined(pid: u32, core: &[usize]) -> Result<(), &'static str> {
-    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).map_err(|_| "the cell's threads")?;
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map_err(|_| because!(Warn, "the cell's threads"))?;
     let mut threads = 0;
     for task in tasks {
         let thread = task
             .ok()
             .and_then(|task| task.file_name().to_str()?.parse::<i32>().ok())
-            .ok_or("the cell's threads")?;
+            .ok_or_else(|| because!(Warn, "the cell's threads"))?;
         let cpus = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(thread))
-            .map_err(|_| "the cell's threads")?;
+            .map_err(|_| because!(Warn, "the cell's threads"))?;
         let on: Vec<usize> = (0..nix::sched::CpuSet::count())
             .filter(|cpu| cpus.is_set(*cpu).unwrap_or(false))
             .collect();
         if on.is_empty() || on.iter().any(|cpu| !core.contains(cpu)) {
-            return Err("a thread of the cell may run off its core");
+            return Err(because!(Warn, "a thread of the cell may run off its core"));
         }
         threads += 1;
     }
     if threads == 0 {
-        return Err("the cell's threads");
+        return Err(because!(Warn, "the cell's threads"));
     }
     Ok(())
 }
@@ -459,18 +495,20 @@ fn walk(directory: &Path) -> Result<Vec<PathBuf>, &'static str> {
     let mut files = Vec::new();
     let mut pending = vec![directory.to_owned()];
     while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next).map_err(|_| "the veiled program directory")? {
-            let entry = entry.map_err(|_| "the veiled program directory")?;
+        for entry in
+            std::fs::read_dir(&next).map_err(|_| because!(Warn, "the veiled program directory"))?
+        {
+            let entry = entry.map_err(|_| because!(Warn, "the veiled program directory"))?;
             let kind = entry
                 .file_type()
-                .map_err(|_| "the veiled program directory")?;
+                .map_err(|_| because!(Warn, "the veiled program directory"))?;
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
                 files.push(entry.path());
             }
             if files.len() + pending.len() > 4096 {
-                return Err("the veiled program directory is too large");
+                return Err(because!(Warn, "the veiled program directory is too large"));
             }
         }
     }
@@ -485,11 +523,12 @@ fn libraries(init: &Path) -> Result<Vec<PathBuf>, &'static str> {
         .arg(init)
         .env_clear()
         .output()
-        .map_err(|_| "ldd is not installed")?;
+        .map_err(|_| because!(Info, "ldd is not installed"))?;
     if !listing.status.success() {
-        return Err("the cell init's libraries are unknown");
+        return Err(because!(Info, "the cell init's libraries are unknown"));
     }
-    let text = String::from_utf8(listing.stdout).map_err(|_| "the cell init's libraries")?;
+    let text = String::from_utf8(listing.stdout)
+        .map_err(|_| because!(Info, "the cell init's libraries"))?;
     let mut paths = BTreeSet::new();
     for word in text.split_whitespace() {
         if word.starts_with('/') {

@@ -21,6 +21,7 @@ use crate::ops::{DispatchContext, domain};
 use crate::secret_state::{self, End, Published, Record};
 use crate::{Error, Result};
 use rtk_custodian::protocol::{GateAnswer, GateCall};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{SecretEnd, SecretGift, SecretRevocationAck, SecretStanding};
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SecretHandleId, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -835,7 +836,12 @@ pub(crate) async fn standing_here(
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     if let Err(error) = settle(context, endpoint, custodian, &mut Told::new()).await {
-        tracing::warn!(target: "rtk_service", %error, "ended secrets wait before a custody backup");
+        note!(
+            Warn,
+            Step::Custodian,
+            "ended secrets wait before a custody backup",
+            outcome = error.outcome()
+        );
     }
     let state = &context.state_dir;
     let mut stands = BTreeSet::new();
@@ -874,7 +880,14 @@ pub(crate) async fn standing_here(
                 stands.insert((handle, generation));
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "a secret is left out of a custody backup: whether it stands is not known",
+                    handle,
+                    outcome = error.outcome()
+                );
                 omitted.insert(handle);
             }
         }

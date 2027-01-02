@@ -4593,9 +4593,10 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
         &format!("[state]\nprogress_dir = {:?}", counters),
     );
     std::fs::write(&config, text).unwrap();
+    let logs = env.path("broker-logs");
     let run = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
-            .env("RUST_LOG", "warn")
+            .env("RTK_LOG_DIRECTORY", &logs)
             .arg("--parent-stdin")
             .arg(&config)
             .output()
@@ -4646,7 +4647,12 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
     let again = run();
     assert!(
         again.status.success()
-            && String::from_utf8_lossy(&again.stderr).contains("Cannot check for rollback"),
+            && rtk_crypto::log::read(rtk_crypto::log::PRIVATE, &logs, Default::default())
+                .unwrap()
+                .iter()
+                .any(
+                    |row| row["file"] == "crates/rtk-broker/src/place.rs" && row["level"] == "warn"
+                ),
         "{again:?}"
     );
 }

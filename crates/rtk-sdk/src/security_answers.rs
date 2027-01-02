@@ -724,5 +724,10 @@ pub(crate) fn disclosures(
     answer
         .limits
         .push(rtk_retention::limits::WITHHOLDING_LIMIT.into());
+    if crate::contradiction::lost_from(ctx.tx, message.space)?
+        .is_some_and(|end| message.seq.0 > end)
+    {
+        answer.limits.push("This device kept this message. The restored server no longer holds it at this position.".into());
+    }
     Ok(answer)
 }

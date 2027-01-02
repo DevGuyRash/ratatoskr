@@ -7,6 +7,7 @@
 //! attachment or space is logged and never stops the pass, the daemon or another attachment.
 use crate::{Error, Result, ops::DispatchContext, ops::bridge::enabled};
 use rtk_bridges::{attach, principal, registration::Registration};
+use rtk_env::log::{Step, note};
 use rtk_types::HasOutcome;
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -42,7 +43,13 @@ async fn run(context: Arc<DispatchContext>, stop: CancellationToken) {
         }
         if let Err(error) = pass(&context, &stop).await {
             // No endpoint or broker yet is the normal state of a starting daemon.
-            tracing::debug!(outcome = %error.outcome(), "bridge pass skipped");
+            note!(
+                Debug,
+                Step::Bridge,
+                "bridge pass skipped; tried again at the next tick",
+                outcome = error.outcome(),
+                tick = TICK
+            );
         }
     }
 }
@@ -54,18 +61,35 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
     let endpoint = runtime.endpoint();
     let store = enabled::store(context)?;
     // Only an admission reads the log: an end is told, and consent published, without it.
-    let kt = runtime.kt_reader().await.ok();
+    let kt = match runtime.kt_reader().await {
+        Ok(kt) => Some(kt),
+        Err(error) => {
+            note!(
+                Debug,
+                Step::Bridge,
+                "key log not readable; no bridge is admitted this pass",
+                outcome = error.outcome()
+            );
+            None
+        }
+    };
     let announcing = visit(context, &runtime, &client, kt.as_ref(), &store, stop).await?;
     if !announcing.is_empty() {
         // Usually one is sequenced at once. Nobody else waits for it: a person can detach meanwhile.
         let deadline = tokio::time::Instant::now() + TICK;
         for id in announcing {
-            let _ = client
-                .wait_accepted(
-                    id,
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                )
+            let waiting = tokio::time::Instant::now();
+            let accepted = client
+                .wait_accepted(id, deadline.saturating_duration_since(waiting))
                 .await;
+            note!(
+                Wait,
+                Step::Bridge,
+                "waited for a bridge announcement to be sequenced",
+                limit = deadline.saturating_duration_since(waiting),
+                elapsed = waiting.elapsed(),
+                accepted = accepted.is_ok()
+            );
         }
         visit(context, &runtime, &client, kt.as_ref(), &store, stop).await?;
     }
@@ -75,12 +99,24 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
             break;
         }
         if let Err(error) = client.confirm_bridge_messages(space).await {
-            tracing::debug!(outcome = %error.outcome(), "bridge attribution awaits current journals");
+            note!(
+                Debug,
+                Step::Bridge,
+                "bridge attribution awaits current journals",
+                space,
+                outcome = error.outcome()
+            );
         }
         let views = match enabled::visible(&runtime, Some(space)).await {
             Ok(views) => views,
             Err(error) => {
-                tracing::debug!(outcome = %error.outcome(), "bridge attachments not readable");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "bridge attachments of the space not readable; space passed over",
+                    space,
+                    outcome = error.outcome()
+                );
                 continue;
             }
         };
@@ -101,7 +137,14 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(outcome = %error.0, "bridged pair invitations not served");
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "bridged pair invitations not served",
+                        space,
+                        bridge = view.principal,
+                        outcome = error.0
+                    );
                 }
             }
         }
@@ -110,7 +153,13 @@ pub async fn pass(context: &Arc<DispatchContext>, stop: &CancellationToken) -> R
             Ok(Some(_)) => client.flush(),
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "bridge consent not published");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "bridge consent not published",
+                    space,
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -140,7 +189,16 @@ async fn visit(
         }
         let before = record.clone();
         if let Err(error) = keep(runtime.endpoint(), client, kt, store, record).await {
-            tracing::warn!(outcome = %error.0, "bridge attachment pass failed");
+            note!(
+                Warn,
+                Step::Bridge,
+                "attachment not brought further this pass",
+                space = record.space,
+                bridge = record.attachment.bridge,
+                announced = record.announced,
+                removed = record.removed,
+                outcome = error.0
+            );
         }
         // What was done before a fault is kept too.
         changed |= *record != before;
@@ -258,6 +316,16 @@ async fn keep(
     let why = if record.stood { ENDED } else { NOT_TAKEN };
     record.withdrawn = Some(over.unwrap_or_else(|| why.into()));
     take_out(endpoint, client, record).await;
+    note!(
+        Change,
+        Step::Bridge,
+        "attachment withdrawn",
+        from = false,
+        to = record.removed,
+        space = record.space,
+        bridge = record.attachment.bridge,
+        stood = record.stood
+    );
     Ok(())
 }
 
@@ -276,7 +344,14 @@ async fn take_out(
 ) {
     let (space, bridge) = (record.space, record.attachment.bridge);
     if let Err(error) = enabled::remove_ended(endpoint, client, space, bridge).await {
-        tracing::debug!(outcome = %error.outcome(), "a bridge that has to leave stays in the space for now");
+        note!(
+            Warn,
+            Step::Bridge,
+            "a bridge that has to leave stays in the space for now; tried again next pass",
+            space,
+            bridge,
+            outcome = error.outcome()
+        );
     }
 }
 

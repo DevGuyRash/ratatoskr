@@ -1010,6 +1010,7 @@ fn succession_after_burn(
         return Ok(false);
     }
     let query = Query {
+        witnessed: None,
         space: target.space,
         after: head.journal.position,
         nonce: [71; 32],

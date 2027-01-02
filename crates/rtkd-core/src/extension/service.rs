@@ -11,6 +11,7 @@ use crate::{
     process::ProcessRole,
     supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
 };
+use rtk_env::log::{Step, note};
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
 use rtk_proto::OutcomeStatus;
@@ -1797,7 +1798,15 @@ impl Extensions {
             && let Err(outcome) =
                 super::effect::resume(endpoint, client, self, operation, permit).await
         {
-            tracing::debug!(%outcome, "extension continuation deferred");
+            note!(
+                Debug,
+                Step::Extension,
+                "extension continuation deferred",
+                space = permit.space,
+                request = permit.request,
+                attempt = permit.attempt,
+                outcome
+            );
         }
         answer
     }

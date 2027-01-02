@@ -180,10 +180,10 @@ fn grant(p: &UsePolicy, kind: ControllerGrantKind) -> VerifiedControllerGrant {
         expires: p.expires,
     };
     VerifiedControllerGrant::verify(
-        &Signed::sign(g, &key).unwrap(),
+        &rtk_secrets::policy::SignedGrant::sign(g, &key).unwrap(),
         &ControllerEvidence {
             creator: p.creator,
-            key: key.verifying_key(),
+            key: rtk_proto::KeyMaterial::Ed25519(key.verifying_key()),
             human: true,
             separation: ControllerSeparation::Cc2,
             user_verified: true,
@@ -320,10 +320,10 @@ fn pass_through_requires_exact_controller_grant_and_records_reveal() {
     assert!(p.validate(now()).is_err());
     let mut rng = SeededRng::from_u64(400);
     let key = SigningKey::generate(&mut rng, KeyClass::Controller);
-    let signed = Signed::sign(g.grant().clone(), &key).unwrap();
+    let signed = rtk_secrets::policy::SignedGrant::sign(g.grant().clone(), &key).unwrap();
     let mut evidence = ControllerEvidence {
         creator: p.creator,
-        key: key.verifying_key(),
+        key: rtk_proto::KeyMaterial::Ed25519(key.verifying_key()),
         human: false,
         separation: ControllerSeparation::Cc2,
         user_verified: true,

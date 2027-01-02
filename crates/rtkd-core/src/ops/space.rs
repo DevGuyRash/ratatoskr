@@ -1,4 +1,5 @@
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_policy::SpaceTemplate;
 use rtk_sdk::SpaceKind;
 
@@ -1675,7 +1676,7 @@ impl DispatchContext {
                         () = stop.cancelled() => return,
                         result = runtime.endpoint().maintain_admission_keys(&client) => {
                             if let Err(error) = result {
-                                tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+                                note!(Warn, Step::Admission, "admission key upkeep deferred to the next pass", principal = runtime.principal(), outcome = error.outcome());
                             }
                         }
                     }
@@ -1685,7 +1686,7 @@ impl DispatchContext {
                             () = stop.cancelled() => return,
                             result = runtime.endpoint().maintain_declarations() => {
                                 if let Err(error) = result {
-                                    tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "declaration upkeep deferred");
+                                    note!(Warn, Step::Admission, "declaration upkeep deferred", principal = runtime.principal(), retry = DECLARATIONS, outcome = rtk_types::HasOutcome::outcome(&error));
                                 }
                             }
                         }
@@ -1708,10 +1709,22 @@ impl DispatchContext {
                 return;
             };
             if let Err(error) = runtime.endpoint().drive_rejoin(&client).await {
-                tracing::warn!(outcome = %error.outcome(), "safe rejoin continues at the next pass");
+                note!(
+                    Warn,
+                    Step::Readmission,
+                    "safe rejoin continues at the next pass",
+                    principal = runtime.principal(),
+                    outcome = error.outcome()
+                );
             }
             if let Err(error) = runtime.endpoint().drive_readmissions(&client).await {
-                tracing::warn!(outcome = %error.outcome(), "readmission continues at the next pass");
+                note!(
+                    Warn,
+                    Step::Readmission,
+                    "readmission continues at the next pass",
+                    principal = runtime.principal(),
+                    outcome = error.outcome()
+                );
             }
         };
         loop {

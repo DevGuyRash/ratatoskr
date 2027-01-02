@@ -33,6 +33,7 @@ use crate::{
 };
 use rtk_crypto::X25519Public;
 use rtk_custodian::CONFINEMENT;
+use rtk_env::log::{Step, note};
 use rtk_env::{Clock, SystemClock};
 use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::{CustodianClass, DurationMs, PrincipalId, Timestamp};
@@ -177,7 +178,12 @@ impl ConfinedPeer {
         {
             Ok(word) => word.unwrap_or_default(),
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %error, "what was seen of this account's agents is lost");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "what was seen of this account's agents is lost; an exposure is assumed",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 Word {
                     exposed: Some((SystemClock.now(), "an unknown program".into())),
                     ..Default::default()
@@ -232,7 +238,11 @@ impl ConfinedPeer {
             return;
         }
         if standing.established().is_some() {
-            tracing::warn!(target: "rtk_service", agent = %who, "an agent of this account runs outside confinement: this custodian is SC-3 from now on");
+            note!(
+                Warn,
+                Step::CellConfinement,
+                "an agent of this account runs outside confinement: this custodian is SC-3 from now on"
+            );
         }
         standing.word.exposed = Some((now, who.to_owned()));
         self.keep(&standing.word);
@@ -240,7 +250,12 @@ impl ConfinedPeer {
 
     fn keep(&self, word: &Word) {
         if let Err(error) = write(&self.state.join(WORD), word) {
-            tracing::warn!(target: "rtk_service", %error, "what is seen of this account's agents is not kept");
+            note!(
+                Warn,
+                Step::Storage,
+                "what is seen of this account's agents is not kept",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
     }
 
@@ -439,8 +454,13 @@ impl ConfinedPeer {
     /// None while the daemon is still starting.
     pub(crate) async fn confines(&self, principal: PrincipalId) -> Option<bool> {
         let watched = self.watched.get()?;
-        if let Some(reason) = self.reachable().await {
-            tracing::debug!(target: "rtk_service", %principal, reason, "this device does not publish X2");
+        if self.reachable().await.is_some() {
+            note!(
+                Debug,
+                Step::CellConfinement,
+                "this device does not publish X2: not every agent of this account is shown to be confined",
+                principal
+            );
             return Some(false);
         }
         let name = watched

@@ -92,6 +92,7 @@ pub(crate) enum Command {
     Observe {
         at: Timestamp,
         custody: Option<(Reader, Seq)>,
+        witnessed: Option<Seq>,
         reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
@@ -573,6 +574,7 @@ pub(crate) async fn observe<P, J>(
     space: SpaceId,
     at: Timestamp,
     custody: Option<(Reader, Seq)>,
+    witnessed: Option<Seq>,
 ) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -580,7 +582,12 @@ where
 {
     let (reply, response) = oneshot::channel();
     handle(shared, space).submit(
-        Command::Observe { at, custody, reply },
+        Command::Observe {
+            at,
+            custody,
+            witnessed,
+            reply,
+        },
         DurationMs::from_millis(shared.limits.retry_after_ms),
     )?;
     response
@@ -1843,11 +1850,18 @@ where
         &mut self,
         at: Timestamp,
         custody: Option<(Reader, Seq)>,
+        witnessed: Option<Seq>,
     ) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
         self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
+        // The same fence orders this proof and new accepts. A signature
+        // proves a lower bound only. Never assign a new item to a lost slot.
+        let lost = witnessed.filter(|through| state.gap.is_none() && *through >= state.next_seq);
+        if lost.is_some() {
+            state.gap = Some(state.next_seq);
+        }
         // Membership may have changed since the journal reader checked it.
         // Never disclose a later roster to a former member or rotated key.
         let provide = if let Some((((principal, device), key), _)) = custody {
@@ -1908,6 +1922,18 @@ where
                 .await?;
             tx.commit().await?;
             self.state = state;
+        }
+        if let Some(through) = lost {
+            rtk_env::log::note!(
+                Change,
+                rtk_env::log::Step::Journal,
+                "proof of lost positions closed this space until a newer backup accounts for them",
+                from = false,
+                to = true,
+                space = self.space,
+                first = state.next_seq,
+                through
+            );
         }
         self.after_grants = looked;
         let head = if provide && state.gap.is_none() {
@@ -2187,8 +2213,13 @@ where
             return;
         }
         match command {
-            Command::Observe { at, custody, reply } => {
-                let result = self.observe(at, custody).await;
+            Command::Observe {
+                at,
+                custody,
+                witnessed,
+                reply,
+            } => {
+                let result = self.observe(at, custody, witnessed).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::RetentionTick => self.maintain_retention().await,
@@ -6641,27 +6672,47 @@ where
         // available but authority writes are closed. Keep the entire
         // batch on the primary path there, including deletion receipts.
         let journal_deletions = self.shared.journals.mode() == crate::journal::ServingMode::Serving;
+        let keys = self.shared.keys.clone();
+        let queue_claim = |target| -> BrokerResult<_> {
+            let signing = keys.signing();
+            let claim = Receipt::new(
+                ReceiptKind::Burned,
+                ReceiptSubject::Message(target),
+                Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
+                now,
+            )?
+            .for_queue(device)?;
+            Ok(Signed::sign(claim, signing)?)
+        };
         let mut pending = BTreeMap::new();
         for signed in &receipts {
             if journal_deletions
-                && signed.statement.kind() == ReceiptKind::Burned
+                && signed.statement.claims_deletion()
                 && let ReceiptSubject::Message(target) = signed.statement.subject()
                 && !pending.contains_key(target)
                 && let Some(sender) =
                     crate::reports::sender(&mut txn, target, true, Some((device, &self.roster)))
                         .await?
             {
-                pending.insert(*target, (sender, signed));
+                // A global burn already cleared all pointers. A live ciphertext
+                // here means sender() checked this device against its audience.
+                let queue = if txn.ciphertext(target.seq).await?.is_some() {
+                    Some(Box::new(queue_claim(*target)?))
+                } else {
+                    None
+                };
+                pending.insert(*target, (sender, signed, queue));
             }
         }
         let mut claims = Vec::new();
         if !pending.is_empty() {
             drop(txn);
-            for (target, (sender, signed)) in pending {
+            for (target, (sender, signed, queue)) in pending {
                 let event = rtk_proto::AuthorityEvent::DeletionClaim {
                     space,
                     sender,
                     receipt: Box::new(signed.clone()),
+                    queue: queue.clone(),
                 };
                 // A new observation time cannot make the same device delete
                 // the same copy again. Keep and forward only the first claim.
@@ -6676,6 +6727,9 @@ where
                     .await?;
                 if !matches!(outcome, rtk_store::AppendOutcome::Deduplicated(_)) {
                     claims.push((sender, signed.clone()));
+                    if let Some(queue) = queue {
+                        claims.push((sender, *queue));
+                    }
                 }
             }
             txn = self.begin(lease).await?;
@@ -6685,7 +6739,7 @@ where
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
-            if journal_deletions && signed.statement.kind() == ReceiptKind::Burned {
+            if journal_deletions && signed.statement.claims_deletion() {
                 continue;
             }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
@@ -6732,7 +6786,7 @@ where
                 reports.push(signed.clone().into());
                 // A delivery cursor may already have pruned this entry. Clear it
                 // idempotently, including when the burn overtakes delivery.
-                if signed.statement.kind() == ReceiptKind::Burned
+                if signed.statement.claims_deletion()
                     && let Some(bytes) = txn.ciphertext(reference.seq).await?
                     && crate::acknowledgment::audience(
                         &LogRecord::decode(&bytes)?,
@@ -6742,15 +6796,7 @@ where
                     .contains(&device)
                 {
                     txn.clear_pointer(device, reference.seq).await?;
-                    let signing = self.shared.keys.signing();
-                    let claim = Receipt::new(
-                        ReceiptKind::Burned,
-                        ReceiptSubject::Message(*reference),
-                        Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
-                        now,
-                    )?
-                    .for_queue(device)?;
-                    reports.push(Signed::sign(claim, signing)?.into());
+                    reports.push(queue_claim(*reference)?.into());
                 }
             }
             if signed.statement.kind().acknowledges()

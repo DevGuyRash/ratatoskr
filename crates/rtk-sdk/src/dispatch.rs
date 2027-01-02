@@ -1027,11 +1027,15 @@ fn evaluate_copy(
                 rtk_codec::to_vec(&(&*copy, message, envelope, class, event, deliver)),
             )
         });
+    let was_visible = copy.may_deliver();
     let decision = if deliver {
         copy.deliver(envelope, class, ctx.now, facts)?
     } else {
         copy.evaluate(envelope, class, ctx.now, facts)?
     };
+    if was_visible && ctx.preview.is_none() {
+        record_hide(ctx, message, decision.burn)?;
+    }
     if let Some((sink, input)) = trace {
         sink.record(rtk_env::TraceRecord::new(
             "runtime.burn",
@@ -1043,13 +1047,45 @@ fn evaluate_copy(
     Ok(decision)
 }
 
+/// Keep a signed observation of the first hide separately from the later deletion.
+fn record_hide(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    burn: rtk_retention::policy::BurnDecision,
+) -> Result<()> {
+    let rtk_retention::policy::BurnDecision::Hide { delete_at, .. } = burn else {
+        return Ok(());
+    };
+    retire_later(ctx.tx, message)?;
+    let held = receive::held(ctx.tx, message)?;
+    if held.has_content() && !receive::ours(ctx, &held.header)? {
+        let receipt = rtk_proto::Receipt::new(
+            ReceiptKind::Burned,
+            rtk_proto::ReceiptSubject::Message(message),
+            rtk_proto::Issuer::Device(ctx.inner.device),
+            ctx.now,
+        )?
+        .with_hidden_until(delete_at)?;
+        queue_receipt(ctx, Signed::sign(receipt, ctx.inner.keys().signing())?)?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Delivery,
+            "recipient copy hidden under the retention floor",
+            from = false,
+            to = true,
+            seq = message.seq
+        );
+    }
+    Ok(())
+}
+
 /// What a reader of the burned message `held` is told: whether this endpoint ever had it to show.
 /// A message for others and one it refused were delivered, as far as they were meant to be (§8.5).
 fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
     let header = &held.header.statement;
     let never_came = held.sender_certificate.is_none()
         && held.refused_at.is_none()
-        && header.sender_device != ctx.inner.device
+        && !receive::ours(ctx, &held.header)?
         && crate::ops::addressed(
             ctx.tx,
             &space::load(ctx.tx, header.space)?,
@@ -1088,6 +1124,7 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
+    let was_visible = copy.may_deliver();
     let decision =
         crate::space_management::message_envelope(ctx.tx, &record, header).and_then(|envelope| {
             let facts = match cause {
@@ -1117,7 +1154,11 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
         }
         Some(BurnDecision::Hide { .. }) | None => {
             let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
-            ctx.tx.put(PENDING_LOCAL, &key, &message)?;
+            if was_visible && let Some(burn) = burn {
+                record_hide(ctx, message, burn)?;
+            } else {
+                retire_later(ctx.tx, message)?;
+            }
             Ok(first)
         }
         Some(BurnDecision::Keep) => Ok(false),
@@ -2744,6 +2785,23 @@ pub(crate) fn view_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool>
     Ok(claims.is_none_or(|claims| claims.available()))
 }
 
+/// A file may have started this attempt before the text was shown (§8.4).
+#[cfg(feature = "surface")]
+pub(crate) fn text_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if view_available(ctx, message)? {
+        return Ok(true);
+    }
+    let key = seq_key(message.space, message.seq);
+    Ok(ctx
+        .tx
+        .get::<ReadClaims>(kind::CLAIM, &key)?
+        .is_some_and(|claims| claims.open_for(ctx.inner.device))
+        && ctx
+            .tx
+            .get::<std::collections::BTreeSet<u64>>(VIEW_PARTS, &key)?
+            .is_some_and(|parts| !parts.contains(&0)))
+}
+
 pub(crate) fn sealed_view(
     ctx: &Ctx<'_>,
     message: MessageRef,
@@ -2905,6 +2963,7 @@ fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], mut claim: ReadClaims) -> Result<bool>
     let tx = ctx.tx;
     let message = claim.target();
     tx.delete(VIEW_PARTS, key)?;
+    crate::attachment::clear_cache(tx, message)?;
     tx.put(kind::CLAIM, key, &claim)?;
     // Only the live attempt could use the last view. Retire it in the same
     // transaction as the warning, even if the inbox entry was coalesced away.

@@ -61,7 +61,7 @@ pub mod smime;
 mod time;
 mod tls;
 
-pub use bin::{bin_path, bin_path_with_features, crash_command, ordinary_bin, test_logs};
+pub use bin::{bin_path, bin_path_with_features, crash_command, logged, ordinary_bin, test_logs};
 pub use dns::FakeDns;
 pub use external::{
     Disposition, ExternalCounts, ExternalFake, ExternalMode, ExternalRequest, IDEMPOTENCY_KEY,

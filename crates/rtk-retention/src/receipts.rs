@@ -131,7 +131,7 @@ pub fn meaning(kind: ReceiptKind) -> &'static str {
         ReceiptKind::ActedUpon => "The agent claims it acted on it.",
         ReceiptKind::OutcomeUnknown => "The effect's outcome cannot be determined.",
         ReceiptKind::Burned => {
-            "The issuer claims it deleted its copy; this is not proof of deletion."
+            "The issuer reports a burn action. A hidden copy remains under its floor. A deletion claim covers only the indicated copy or queue entry."
         }
         ReceiptKind::WebhookDelivered => {
             "The sink returned 2xx; nothing follows about what it did with the request."

@@ -1,7 +1,9 @@
 //! §7.11 "Local-device adapters": the custodian presents a held PIN to a smartcard or an HSM beside
 //! it, whose own retry counter bounds guessing. What comes back is an OpenSSH file signature that
 //! verified under the public key the policy names, so nothing of the PIN is in it.
-use super::schema::{AdapterManifest, ProjectedValue, Projection, fixed_error, outside, pkcs11};
+#[cfg(target_os = "linux")]
+use super::schema::ProjectedValue;
+use super::schema::{AdapterManifest, Projection, fixed_error, outside, pkcs11};
 use super::{BoundAdapter, Finish, Plan, PlanInput, StepResult};
 use crate::{Error, Result, value::SecretValue};
 use rtk_secrets::policy::Destination;
@@ -56,6 +58,7 @@ fn scheme(key: &PublicKey) -> Option<(&'static str, bool)> {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DevicePlan {
     /// The armored signature over the document, once `raw` verifies under the policy's key.
     fn signature(&self, signed: &[u8], raw: &[u8; 64]) -> Result<String> {
@@ -95,6 +98,7 @@ impl DevicePlan {
 
 /// Append a positive number the way SSH writes one: without leading zeros, and with one zero byte
 /// where its first bit would read as a sign.
+#[cfg(target_os = "linux")]
 fn integer(out: &mut Vec<u8>, number: &[u8]) {
     let first = number.iter().position(|byte| *byte != 0);
     let digits = first.map_or(&[][..], |first| &number[first..]);
@@ -169,6 +173,7 @@ impl crate::Custodian {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (digest, mechanism, input, value, version);
+            let _ = (&plan.token, &plan.key_id);
             Err(Error::new(
                 rtk_types::Outcome::CapabilityAbsent,
                 "a PKCS#11 device needs Linux on the custodian's machine",

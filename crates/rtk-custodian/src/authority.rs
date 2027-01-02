@@ -27,6 +27,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::state::{AuthorityWatch, HandleRecord, LedgerEvent, UseLedgerEntry};
 use crate::value::SecretValue;
+use rtk_env::log::{Step, note};
 use rtk_secrets::issuance::{AuthorityMonitor, Intent};
 use rtk_secrets::policy::{Destination, UseForm, UsePolicy};
 use rtk_secrets::{AuthorityHandleId, IssuanceId};
@@ -141,13 +142,11 @@ impl Custodian {
                 {
                     Ok(Ok(listed)) => Some(listed),
                     Ok(Err(error)) => {
-                        tracing::warn!(outcome = %error.outcome, "AF5: an accepted credential's issuer authority could not be listed");
+                        note!(Warn, Step::Custodian, "AF5: an accepted credential's issuer authority could not be listed; later listings report all that the gate did not create", handle, outcome = error.outcome);
                         None
                     }
                     Err(_) => {
-                        tracing::warn!(
-                            "AF5: an accepted credential's issuer authority listing timed out"
-                        );
+                        note!(Warn, Step::Custodian, "AF5: an accepted credential's issuer authority listing timed out; later listings report all that the gate did not create", handle, limit = LISTING_DEADLINE);
                         None
                     }
                 };
@@ -207,10 +206,22 @@ impl Custodian {
             tokio::pin!(stop);
             loop {
                 if let Err(error) = self.discard_closed_issuance().await {
-                    tracing::warn!(outcome = %error.outcome, "closed issuance cleanup deferred");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "closed issuance cleanup deferred to the next pass",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
                 }
                 if let Err(error) = self.monitor_authority().await {
-                    tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "AF5 authority pass did not run; tried again at the next",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
                 }
                 tokio::select! {
                     _ = &mut stop => break,
@@ -222,7 +233,13 @@ impl Custodian {
         let probes = async {
             loop {
                 if let Err(error) = self.probe_replaced_values().await {
-                    tracing::warn!(outcome = %error.outcome, "probes of replaced values deferred");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "probes of replaced values deferred to the next pass",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
                 }
                 tokio::select! {
                     _ = stopped.notified() => return,
@@ -273,10 +290,13 @@ impl Custodian {
                                 Err(Error::unknown("the issuer authority listing timed out"))
                             });
                     if let Err(error) = watched {
-                        tracing::warn!(
-                            handle = %handle,
-                            outcome = %error.outcome,
-                            "AF5 issuer authority listing failed; it is retried while due"
+                        note!(
+                            Warn,
+                            Step::Custodian,
+                            "AF5 issuer authority listing failed; it is retried while due",
+                            handle,
+                            limit = LISTING_DEADLINE,
+                            outcome = error.outcome
                         );
                     }
                 });
@@ -413,10 +433,11 @@ impl Custodian {
                         on_behalf_of: None,
                     },
                 )?;
-                tracing::warn!(
-                    handle = %record.bundle.policy.handle,
-                    appeared = quarantined.len(),
-                    "AF5: the issuer lists authority the gate did not create"
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "AF5: the issuer lists authority the gate did not create; it is quarantined",
+                    handle = record.bundle.policy.handle
                 );
             }
             txn.put_authority_watch(handle, watch);

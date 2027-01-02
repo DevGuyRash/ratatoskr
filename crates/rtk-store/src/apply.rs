@@ -99,6 +99,12 @@ pub trait ApplyTxn: Send {
         seq: rtk_types::Seq,
         item: Vec<u8>,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Remove only this recipient's queue entry on a local burn (§8.2).
+    fn clear_pointer(
+        &mut self,
+        recipient: rtk_types::DeviceId,
+        seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,

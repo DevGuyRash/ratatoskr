@@ -2214,7 +2214,7 @@ fn author(ctx: &mut Ctx<'_>, header: &SignedHeader) -> Result<Option<PrincipalId
     facts::signer(ctx.tx, device, |key| header.verify(key).is_ok())
 }
 
-fn ours(ctx: &Ctx<'_>, header: &SignedHeader) -> Result<bool> {
+pub(crate) fn ours(ctx: &Ctx<'_>, header: &SignedHeader) -> Result<bool> {
     Ok(header.statement.sender_device == ctx.inner.device
         && crate::device_rotation::own_keys(ctx)?
             .iter()

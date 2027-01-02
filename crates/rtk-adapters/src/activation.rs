@@ -108,8 +108,8 @@ impl std::fmt::Debug for Environment {
 pub struct RunSettings {
     /// The command.
     pub command: ActivationCommand,
-    /// The directory it works in.
-    pub workspace: PathBuf,
+    /// The directory it works in. Only one in a virtual machine can have none.
+    pub workspace: Option<PathBuf>,
     /// Whether it runs inside the platform's confinement (X2) or directly as this user (X0).
     pub confined: bool,
     /// How long a run may take, in milliseconds.
@@ -702,12 +702,14 @@ fn run_confined(plan: &Plan, stop: &AtomicBool, confine: Confine) -> Result<RunE
 
 fn run_unconfined(plan: &Plan, stop: &AtomicBool) -> Result<RunEnd, AdapterError> {
     let settings = &plan.settings;
+    let workspace = (settings.workspace.as_deref())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
     let (reader, writer) = io::pipe()?;
     let mut command = Command::new(settings.command.program());
     command
         .args(settings.command.args())
         .stdin(reader.try_clone()?)
-        .current_dir(&settings.workspace)
+        .current_dir(workspace)
         .env_clear()
         .envs(
             settings

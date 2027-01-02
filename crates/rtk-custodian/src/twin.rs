@@ -405,10 +405,7 @@ impl Custodian {
             }
             // A persistent mismatch: the agent receives `sealed`; the gate charged one bit to each
             // lineage, dropped the field for this secret and recorded `orp-reflection-suspected`.
-            tracing::warn!(
-                adapter = adapter.manifest().id,
-                "twin mismatch persisted: orp-reflection-suspected"
-            );
+            // No diagnostic: what a comparison found depends on the values.
             Ok(crate::protocol::SEALED.to_vec())
         }
         .await;

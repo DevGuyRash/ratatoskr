@@ -52,6 +52,10 @@ pub struct ReportRecipient {
     pub expires: Timestamp,
 }
 impl ReportRecipient {
+    fn matches(&self, member: &DeviceCertificate) -> bool {
+        self.principal == member.principal && self.device == member.device
+    }
+
     fn check_terms(&self) -> Result<()> {
         if self.onward_policy.trim().is_empty()
             || !rtk_labels::inventory::valid_text(&self.onward_policy, 128)
@@ -279,6 +283,7 @@ pub struct ReportedMessage {
 /// A reported message whose sender, header and content are proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedMessage {
+    pub evidence: rtk_api::dto::ReportEvidence,
     /// The reported policy as sent, without the capability token or any envelope.
     #[cfg(feature = "surface")]
     pub use_policy: Option<serde_json::Value>,
@@ -315,7 +320,7 @@ fn check_member(policy: &ReportingPolicy, roster: &[DeviceCertificate]) -> Resul
     named.check_terms()?;
     let member = roster
         .iter()
-        .find(|m| m.device == named.device && m.principal == named.principal)
+        .find(|m| named.matches(m))
         .ok_or(Outcome::NotAdmitted)?;
     recipient.verify(&member.device_key)?;
     if named.retention == DurationMs::ZERO {
@@ -371,11 +376,18 @@ pub(crate) fn verify_held(
 pub(crate) fn follow_roster(policy: &mut crate::SpacePolicy, roster: &[DeviceCertificate]) {
     if let Some(declared) = &mut policy.reporting
         && let Some(recipient) = &declared.recipient
-        && roster.iter().all(|member| {
-            let named = &recipient.statement;
-            (member.principal, member.device) != (named.principal, named.device)
-        })
+        && !roster
+            .iter()
+            .any(|member| recipient.statement.matches(member))
     {
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Disclosure,
+            "reporting device in the space",
+            from = true,
+            to = false,
+            space = declared.space
+        );
         declared.recipient = None;
     }
 }
@@ -394,21 +406,25 @@ pub(crate) fn receive_offer(
     ctx.tx
         .put(OFFER, &offer_key(space, &offer.statement), &offer)
 }
-fn offer_key(space: SpaceId, of: &ReportRecipient) -> Vec<u8> {
+fn offer_key(space: SpaceId, recipient: &ReportRecipient) -> Vec<u8> {
     [
         space.as_bytes().as_slice(),
-        of.device.as_bytes(),
-        of.principal.as_bytes(),
+        recipient.principal.as_bytes(),
+        recipient.device.as_bytes(),
     ]
     .concat()
 }
-fn offers(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+fn offers(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+    let roster = crate::space::shown_roster(ctx, space)?;
     Ok(ctx
         .tx
         .scan::<Signed<ReportRecipient>>(OFFER, space.as_bytes())?
         .into_iter()
         .map(|(_, offer)| offer)
-        .filter(|offer| offer.statement.expires > ctx.now)
+        .filter(|offer| {
+            offer.statement.expires > ctx.now
+                && roster.iter().any(|member| offer.statement.matches(member))
+        })
         .collect())
 }
 fn recipient(
@@ -630,22 +646,44 @@ fn authenticated(
     Ok((report, sender, digest, maker))
 }
 
-/// Only show verified content with a signed check of this exact annotation, including its MAC.
+/// `authenticated` checked this exact position and the server's key history. Only an
+/// installed appointment can retire its MAC check. A failed connection never does.
+fn former_server(
+    ctx: &Ctx<'_>,
+    source: MessageRef,
+    maker: rtk_crypto::VerifyingKey,
+) -> Result<bool> {
+    let space = source.space;
+    if maker == crate::succession::retention_key(ctx, space)? {
+        return Ok(false);
+    }
+    if let Some((_, through, _)) = crate::succession::archive(ctx.tx, space)? {
+        return Ok(source.seq <= through);
+    }
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    Ok(crate::sequencer::intervals(&moves).any(|(end, _)| source.seq <= end))
+}
+
+/// Show which evidence established acceptance, independently for each item.
 pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+    use rtk_api::dto::ReportEvidence;
     let (report, sender, digest, maker) = authenticated(ctx, packet)?;
     let check = ctx
         .tx
         .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?;
-    match check {
+    let evidence = match check {
         Some(check) => {
             let checked = check.verify(&crate::server_keys::of_kept(ctx.tx, maker, &check)?)?;
             if checked.annotation_digest != digest || !checked.valid {
                 return Err(Outcome::SignatureInvalid.into());
             }
+            ReportEvidence::TagChecked
         }
-        None if maker != crate::succession::retention_key(ctx, packet.source.space)? => {}
+        None if former_server(ctx, packet.source, maker)? => {
+            ReportEvidence::FormerServerSignedDeliveryTagNotRechecked
+        }
         None => return Err(Outcome::PolicyInputStale.into()),
-    }
+    };
     let header = report.header();
     let device = header.statement.sender_device;
     let statement = &report.annotation().statement;
@@ -655,6 +693,7 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
     rtk_codec::write_bytes(&mut plaintext, report.plaintext());
     let decoded = rtk_proto::SealedBody::from_plaintext(&plaintext).ok();
     Ok(VerifiedMessage {
+        evidence,
         #[cfg(feature = "surface")]
         use_policy: decoded.as_ref().and_then(|body| {
             let Payload::Secret(secret) = &body.payload else {
@@ -953,14 +992,17 @@ impl crate::BrokerClient {
                     else {
                         continue;
                     };
-                    if maker != crate::succession::retention_key(ctx, report.space)? {
+                    if ctx.tx.exists(TAG_CHECK, &digest)? {
+                        continue;
+                    }
+                    if former_server(ctx, packet.source, maker)? {
                         rtk_env::log::note!(
                             Info,
                             rtk_env::log::Step::Client,
                             "reported message was stamped by an earlier server; its signature stands in for the check",
                             space = report.space
                         );
-                    } else if !ctx.tx.exists(TAG_CHECK, &digest)? {
+                    } else {
                         queries.push((
                             digest,
                             Query {

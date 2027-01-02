@@ -221,10 +221,11 @@ impl Endpoint {
 
     /// Inspect the actual text submission before uploading its attachments. An identical
     /// retry reuses the previous entry, so there is no new delivery to predict.
+    /// Each stored source names its message, file index and whether the draft sets a new end.
     pub async fn preview_submission(
         &self,
         mut compose: crate::Compose,
-        copies: Vec<(MessageRef, usize)>,
+        copies: Vec<(MessageRef, usize, bool)>,
         max_bytes: u64,
         mut deadlines: Vec<rtk_types::Timestamp>,
         key: rtk_types::RequestId,
@@ -234,10 +235,13 @@ impl Endpoint {
             if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
                 return Ok(None);
             }
-            for (source, index) in copies {
+            for (source, index, sets_end) in copies {
                 let copy =
                     crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
                         .map_err(SdkError::Outcome)?;
+                if sets_end {
+                    crate::attachment::require_unset_end(&copy)?;
+                }
                 deadlines.extend(copy.expires_at);
                 compose.derived_from.insert(source);
             }

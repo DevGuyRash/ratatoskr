@@ -26,11 +26,7 @@ pub trait WebAuthnVerifier {
     ) -> Result<(), IdentityError>;
 }
 
-/// Whom the credentials that Ratatoskr's own programs make on a security key are for. It is no
-/// domain name anybody can hold, so no web site can ask a key for a signature under it.
-pub const SECURITY_KEY_PARTY: &str = "ratatoskr.controller";
-/// The origin those programs name in the client data.
-pub const SECURITY_KEY_ORIGIN: &str = "https://ratatoskr.controller";
+pub use rtk_crypto::{SECURITY_KEY_ORIGIN, SECURITY_KEY_PARTY};
 
 /// The relying party of [`SECURITY_KEY_PARTY`]. It is the same for everybody, so every endpoint
 /// checks such a key without a deployment's configuration.

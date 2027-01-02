@@ -627,6 +627,26 @@ pub struct PgSequencedTxn {
     items: Vec<SequencedItem>,
     _turn: writers::Turn,
 }
+async fn clear_pointer(
+    slot: &mut Option<TransactionClient>,
+    space: SpaceId,
+    recipient: DeviceId,
+    seq: Seq,
+) -> StoreResult<()> {
+    let seq = u64_i64(seq.0, "sequence")?;
+    let client = slot.take().ok_or(StoreError::Backend(
+        "primary transaction unavailable".into(),
+    ))?;
+    let result = client
+        .execute(
+            "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
+            &[&space_bytes(space), &recipient.as_bytes().as_slice(), &seq],
+        )
+        .await
+        .map_err(pg_error);
+    client.finish(slot, result).map(|_| ())
+}
+
 impl SequencedTxn for PgSequencedTxn {
     async fn transfer_space(
         mut self,
@@ -802,22 +822,7 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
-        let seq = u64_i64(seq.0, "sequence")?;
-        let client = self.client.take().ok_or(StoreError::Backend(
-            "primary transaction unavailable".into(),
-        ))?;
-        let result = client
-            .execute(
-                "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
-                &[
-                    &space_bytes(self.space),
-                    &recipient.as_bytes().as_slice(),
-                    &seq,
-                ],
-            )
-            .await
-            .map_err(pg_error);
-        client.finish(&mut self.client, result).map(|_| ())
+        clear_pointer(&mut self.client, self.space, recipient, seq).await
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let client = self.client.take().ok_or(StoreError::Backend(
@@ -1997,6 +2002,16 @@ impl ApplyTxn for PgApplyTxn {
         .await;
         client.finish(&mut self.client, result)
     }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        clear_pointer(
+            &mut self.client,
+            space_scope(self.head.scope)?,
+            recipient,
+            seq,
+        )
+        .await
+    }
+
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),

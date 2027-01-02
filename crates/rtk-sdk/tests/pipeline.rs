@@ -1614,15 +1614,15 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
             .refusal_rule
             .is_none()
     );
-    assert_eq!(
-        bob.endpoint
+    let local = bob.endpoint.message_trace(message).await.unwrap();
+    assert!(local.private_refusal && local.refusal_rule.is_none());
+    assert!(
+        !alice
+            .endpoint
             .message_trace(message)
             .await
             .unwrap()
-            .refusal_rule
-            .unwrap()
-            .subject,
-        alice.principal.to_string()
+            .private_refusal
     );
     // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
     for endpoint in [&bob.endpoint, &alice.endpoint] {
@@ -1770,10 +1770,24 @@ async fn withdrawn_manifest_cannot_authorize_dispatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
-    let pki = common::system_pki();
+    operation_list_and_explanation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recipient_with_the_senders_device_number_explains_its_own_revealed_denial() {
+    operation_list_and_explanation(true).await;
+}
+
+async fn operation_list_and_explanation(same_number: bool) {
+    let mut pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let sender = Member::enroll(&pki, 2931, PrincipalKind::Human).await;
+    if same_number {
+        pki.same_number = Some(*sender.device.as_bytes());
+    }
     let agent = Member::enroll(&pki, 2932, PrincipalKind::Agent).await;
+    assert_eq!(sender.device == agent.device, same_number);
+    assert_ne!(sender.principal, agent.principal);
     introduce(&sender, &agent).await;
     let mut policy = agent.endpoint.agent_policy().await.unwrap().unwrap();
     policy.operation_allow_list = ["send".into()].into();
@@ -1828,6 +1842,15 @@ async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
     agent.endpoint.narrow_consent(next).await.unwrap();
     let refused = typed_request(&sender, &agent, &a, space, "send", "send").await;
     assert!(agent.endpoint.inbox_entry(refused).await.unwrap().is_none());
+    assert_eq!(
+        agent
+            .endpoint
+            .message_trace(refused)
+            .await
+            .unwrap()
+            .refusal_rule,
+        Some(rtk_policy::RuleRef::from_rule(&reveal))
+    );
     eventually(&sender.endpoint, || async {
         sender
             .endpoint

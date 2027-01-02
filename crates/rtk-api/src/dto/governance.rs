@@ -118,6 +118,12 @@ pub struct DeviceCheckpoint {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Native service process only. This supplies no agent execution class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
+    /// The installed custodian's own observation, when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_confinement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_checkpoint: Option<DeviceCheckpoint>,
     /// The principal is on probation and may do less until that ends (§13.3).
@@ -1121,9 +1127,9 @@ pub struct ConfirmRequest {
     /// exact policy generation. They confer no authority without this separate confirmation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
-        description = "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy."
+        description = "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy."
     )]
-    pub secret_grants: Vec<Rce<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>,
+    pub secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
     #[schemars(
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
     )]

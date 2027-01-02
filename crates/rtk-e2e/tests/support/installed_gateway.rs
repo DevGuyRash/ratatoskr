@@ -1004,7 +1004,7 @@ async fn give(
         matches!(answer, IngestAnswer::PendingActivation { .. }),
         "{answer:?}"
     );
-    let grant = Signed::sign(
+    let grant = secrets::policy::SignedGrant::sign(
         secrets::policy::ControllerGrant {
             kind: secrets::policy::ControllerGrantKind::PassThrough,
             creator,

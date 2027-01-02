@@ -182,6 +182,7 @@ fn all_vectors() -> Vectors {
             space: space(),
             sender: other_device(),
             receipt: Box::new(Signed::sign(deletion, &keys.device).unwrap()),
+            queue: None,
         },
     );
     v.add(

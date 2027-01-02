@@ -29,6 +29,7 @@ use rtk_api::{
     OperationId,
     dto::{SecretUseRequest, SecretUseResult},
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::{
     CallResult, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse, ExternalSystem,
     LookupAnswer,
@@ -530,7 +531,14 @@ pub(crate) async fn use_secret(
                     )
                     .await
                 {
-                    tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "a refused secret use is not on record",
+                        handle = input.handle,
+                        request,
+                        outcome = failure.outcome()
+                    );
                 }
             }
             return Err(error);

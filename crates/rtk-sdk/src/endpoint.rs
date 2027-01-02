@@ -1,6 +1,7 @@
 //! The endpoint: its key store, private database, clock, randomness and trust anchors (§4.1,
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
+use rtk_env::log::{Step, note};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -314,6 +315,8 @@ impl Ctx<'_> {
 
     /// Isolate each independent recovery item. Snapshot keys before modifying rows
     /// so a failed decode or write cannot undo other work or skip the next key.
+    /// The log names the caller, whose records these are.
+    #[track_caller]
     pub(crate) fn recover_records(
         &mut self,
         kind: &'static str,
@@ -329,7 +332,12 @@ impl Ctx<'_> {
             self.tx.raw().execute_batch("SAVEPOINT recover_record")?;
             if let Err(error) = recover(self, &key) {
                 self.tx.raw().execute_batch("ROLLBACK TO recover_record")?;
-                tracing::warn!(kind, outcome = %error.outcome(), "endpoint record remains held");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "endpoint record remains held: recovering it failed",
+                    outcome = error.outcome()
+                );
             }
             self.tx.raw().execute_batch("RELEASE recover_record")?;
         }
@@ -755,7 +763,7 @@ impl Endpoint {
                 };
                 rtk_env::failpoint!("endpoint.initialized")?;
                 keystore.remove(CREATING_KEY)?;
-                tracing::info!(target: "rtk_sdk", "created a new endpoint device");
+                note!(Info, Step::Storage, "created a new endpoint device", device = device);
                 Ok((db, keys, device, rng, StartupState::NotEnrolled))
             })?
             .await??;
@@ -1321,7 +1329,13 @@ impl Endpoint {
             .run_changed(move |ctx| facts::apply_burn_feed(ctx, space, &entries, &head))
             .await;
         if let Err(SdkError::Retention(rtk_retention::Error::Contradicted(reason))) = &applied {
-            tracing::warn!(target: "rtk_sdk", reason, "burn feed contradicted");
+            note!(
+                Error,
+                Step::Message,
+                "burn feed contradicted; the space stops",
+                space,
+                development_detail = reason.to_string()
+            );
             self.run_changed(move |ctx| crate::space::contradict(ctx, space))
                 .await?;
         }

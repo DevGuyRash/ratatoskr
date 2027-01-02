@@ -216,6 +216,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         "burn.sync",
         Box::new(move |client: &Client| {
             let query = rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: nonce(),

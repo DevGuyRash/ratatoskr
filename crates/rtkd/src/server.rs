@@ -792,7 +792,7 @@ async fn resume(
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\
          3. Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal. Keep the original objection deadline. If the replacement already enrolled, use its principal for any further re-issue.\n\
-         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. If a space has a gap that the journals cannot fill, its members start a new one.\n\
+         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space whose positions are all accounted for can continue here. Members return signed evidence of missing positions when they reconnect, without message contents. If the last position cannot be established, find a newer backup before writing or use `rtk space recover` with propose to start a new space.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
         dir = dir.display(),
         files = file_report(&resumed.files),

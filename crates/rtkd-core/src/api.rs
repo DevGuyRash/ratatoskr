@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod mcp;
@@ -1574,16 +1574,28 @@ impl crate::ops::DispatchContext {
             if recovery || given {
                 let confirmation = rtk_api::dto::Rce::new(&confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                if !touched.secret_grants.is_empty() {
+                    return Ok(
+                        serde_json::json!({ "proposal": proposal, "confirmation": confirmation, "secret_grants": touched.secret_grants }),
+                    );
+                }
                 return Ok(serde_json::json!({ "confirmation": confirmation }));
             }
-            return self.confirm_as(caller, proposal, &confirmation).await;
+            return self
+                .confirm_as(
+                    caller,
+                    proposal,
+                    &confirmation,
+                    touched.secret_grants.clone(),
+                )
+                .await;
         }
         if let Some(asked) = &asked {
             let who = match rtk_sdk::proposal_decision(asked) {
                 Ok(decision) => who_they_are(&runtime, &decision).await?,
                 Err(_) => {
                     // Refused before anybody is asked to touch a key.
-                    crate::security_key::rendered(asked)?;
+                    crate::security_key::rendered(asked, &[])?;
                     String::new()
                 }
             };
@@ -1609,7 +1621,8 @@ impl crate::ops::DispatchContext {
         };
         let confirmation =
             crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
-        self.confirm_as(caller, proposal, &confirmation).await
+        self.confirm_as(caller, proposal, &confirmation, Vec::new())
+            .await
     }
     /// The pending proposal of the caller, wherever it waits.
     async fn held_proposal(
@@ -1636,6 +1649,7 @@ impl crate::ops::DispatchContext {
         caller: ApiCaller,
         proposal: rtk_types::ProposalId,
         confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        secret_grants: Vec<rtk_api::dto::Rce<rtk_secrets::policy::SignedGrant>>,
     ) -> Result<Value> {
         let operation = rtk_api::OperationId::Confirm;
         let request = rtk_api::Request::Confirm(rtk_api::dto::ConfirmRequest {
@@ -1644,7 +1658,7 @@ impl crate::ops::DispatchContext {
                 rtk_api::dto::Rce::new(confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?,
             ),
-            secret_grants: Vec::new(),
+            secret_grants,
         });
         crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await
     }
@@ -1867,13 +1881,18 @@ impl Asking {
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
     local: PeerListener,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     keeper: Option<PeerListener>,
     #[cfg(unix)]
     socket: PathBuf,
     #[cfg(unix)]
     socket_inode: (u64, u64),
-    loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
+    loopback: Option<(rtk_ipc::Listening, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
     doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
@@ -1924,7 +1943,12 @@ impl<E: ApiExecutor> LocalApi<E> {
         let local = PeerListener::bind_for(socket, &admitted).await?;
         let api =
             Self::serving(local, socket, operator, person, tokens, executor, loopback).await?;
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         {
             let endpoint = crate::service::Service::Endpoint;
             if socket == endpoint.api_socket() && matches!(endpoint.agent_programs(), Ok(Some(_))) {
@@ -1953,7 +1977,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         let loopback_label = decision.label();
         let tcp = match decision {
             LoopbackDecision::Enabled(guard) => {
-                Some((TcpListener::bind(loopback.address).await?, Arc::new(guard)))
+                Some((rtk_ipc::listen(loopback.address).await?, Arc::new(guard)))
             }
             LoopbackDecision::Disabled => None,
         };
@@ -1965,7 +1989,12 @@ impl<E: ApiExecutor> LocalApi<E> {
                 .delegates()
                 .and_then(|delegates| delegates.serve(&socket)),
             local,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             keeper: None,
             #[cfg(unix)]
             socket,
@@ -1986,10 +2015,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         })
     }
     pub fn loopback_addr(&self) -> Result<Option<SocketAddr>> {
-        self.loopback
-            .as_ref()
-            .map(|(listener, _)| listener.local_addr().map_err(Error::from))
-            .transpose()
+        Ok(self.loopback.as_ref().map(|(listener, _)| listener.address))
     }
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
@@ -2016,7 +2042,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                     doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
                 accepted = async {
-                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))]
                     if let Some(keeper) = &self.keeper {
                         return tokio::select! {
                             client = self.local.accept() => client,
@@ -2037,7 +2063,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 },
-                accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async { match &self.loopback { Some((listener, guard)) => listener.socket.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -2062,7 +2088,12 @@ impl<E> Drop for LocalApi<E> {
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
             let _ = std::fs::remove_file(&self.socket);
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if self.keeper.is_some() {
                 let _ = std::fs::remove_file(crate::service::Service::Endpoint.keeper_socket());
             }
@@ -2095,9 +2126,10 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 listener,
                 namespace_init,
             } => {
-                let (Ok(address), Ok(listener)) =
-                    (listener.local_addr(), TcpListener::from_std(listener))
-                else {
+                let (Ok(address), Ok(listener)) = (
+                    listener.local_addr(),
+                    tokio::net::TcpListener::from_std(listener),
+                ) else {
                     return;
                 };
                 loop {
@@ -2435,6 +2467,41 @@ pub async fn key_step_locally(
 ) -> Result<Value> {
     shell_post(socket, uid, token, "/v1/security-key", step).await
 }
+/// Confirm a pending §4.2 device code from the person's session. The
+/// daemon sees only the code digest. The PIN stays with the authenticator.
+pub async fn approve_by_key(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    ticket: &str,
+    selection: Value,
+) -> Result<Value> {
+    use crate::security_key::{Answered, KeyStep, answer};
+    let code = crate::roles::enrollment::approval::read_code(
+        &mut crate::secret_confirmation::DeviceInput::stdin(),
+    )
+    .await?;
+    let digest = rtk_crypto::sha256(code.as_bytes());
+    let ask = async |touch| {
+        let step = KeyStep::DeviceCode {
+            ticket: ticket.to_owned(),
+            selection: selection.clone(),
+            digest,
+            touch,
+        };
+        key_step_locally(socket, uid, token, &step).await
+    };
+    let said = ask(None).await?;
+    let Ok(shown) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let Answered::Decided(touch) = answer(&shown, devices, false)? else {
+        return Err(Error::malformed("device admission"));
+    };
+    ask(Some(touch)).await
+}
+
 /// Make the security keys at `devices`, or those that are plugged in, the controllers of the
 /// installation's principal: the person's side of [`crate::security_key::enroll`].
 pub async fn enroll_security_keys(

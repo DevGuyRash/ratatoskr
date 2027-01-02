@@ -50,6 +50,13 @@ async fn claim_by(
         corr: 0,
         body: rtk_codec::to_vec(&request).unwrap(),
     });
+    if let ReceiptSubject::Message(target) = request.statement.receipt.statement.subject() {
+        assert!(rtk_broker::archive_request(&frame, target.space));
+        assert!(!rtk_broker::archive_request(
+            &frame,
+            rtk_types::SpaceId::from_bytes([0; 16])
+        ));
+    }
     let reply = client.call_frame(frame).await;
     if reply.is::<rtk_proto::Refused>() {
         return Err(refused(&reply));

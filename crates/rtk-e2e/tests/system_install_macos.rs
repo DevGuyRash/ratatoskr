@@ -23,6 +23,9 @@ mod group;
 #[path = "support/installed_gateway.rs"]
 mod installed_gateway;
 #[cfg(target_os = "macos")]
+#[path = "support/listed_agent.rs"]
+mod listed_agent;
+#[cfg(target_os = "macos")]
 #[path = "support/system_install_macos.rs"]
 mod proof;
 #[cfg(target_os = "macos")]

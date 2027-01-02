@@ -37,6 +37,7 @@ async fn burned(client: &mut Client, broker: &rtk_crypto::VerifyingKey, target: 
     tokio::time::timeout(WAIT, async {
         loop {
             let query = Query {
+                witnessed: None,
                 space: target.space,
                 after: 0,
                 nonce: [36; 32],

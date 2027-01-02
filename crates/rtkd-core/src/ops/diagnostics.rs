@@ -1685,9 +1685,11 @@ async fn explain_endpoint(
             retry_after: None,
             outcome: outcome.clone(),
             published_reason: None,
-            meaning: published_reason
-                .clone()
-                .map(|rule| format!("Refused by your rule for {rule}.")),
+            meaning: if trace.private_refusal {
+                Some("One of your rules refused this request. The owner can review the rules with `rtk consent ls`.".into())
+            } else {
+                published_reason.as_ref().map(|rule| format!("Refused by your rule for {rule}."))
+            },
         }),
         HistoryStatus::Burned => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
@@ -1969,11 +1971,17 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
-                let queue_claims: Vec<_> = endpoint
-                    .signed_receipts(message)
-                    .await
-                    .map_err(domain)?
-                    .into_iter()
+                let signed = endpoint.signed_receipts(message).await.map_err(domain)?;
+                let hidden: Vec<_> = signed
+                    .iter()
+                    .filter(|r| r.statement.hidden_until().is_some())
+                    .collect();
+                if !hidden.is_empty() {
+                    detail["hidden_under_floor"] = serde_json::to_value(hidden)
+                        .map_err(|_| Error::malformed("hidden copies"))?;
+                }
+                let queue_claims: Vec<_> = signed
+                    .iter()
                     .filter(|r| r.statement.queue_device().is_some())
                     .collect();
                 if !queue_claims.is_empty() {
@@ -2223,6 +2231,10 @@ fn receipt_trace(receipt: &rtk_proto::Receipt) -> Result<rtk_api::dto::ReceiptTr
                 "This device lowered the wake from {granted} to {admitted} (recipient-policy)."
             ),
             Some((_, _, admitted)) => format!("This device admitted a {admitted} wake."),
+            None if let Some(floor) = receipt.hidden_until() => format!(
+                "This device hid the message and retained it under the floor in force until {} (milliseconds since the epoch).",
+                floor.as_millis()
+            ),
             None => rtk_retention::receipts::meaning(receipt.kind()).to_owned(),
         },
     })

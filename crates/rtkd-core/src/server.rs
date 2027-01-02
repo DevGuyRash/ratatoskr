@@ -10,6 +10,7 @@
 //! ```
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_crypto::KeyStore;
+use rtk_env::log::{Step, note};
 use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_types::Outcome;
 use std::{
@@ -392,7 +393,13 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
         } => {
             let (chain, key) = (std::path::absolute(chain)?, std::path::absolute(key)?);
             rtk_net::tls::TlsIdentity::from_files(&chain, &key).map_err(|error| {
-                tracing::error!(%error, "unusable certificate chain or key");
+                note!(
+                    Error,
+                    Step::Tls,
+                    "unusable certificate chain or key",
+                    os_error = error.raw_os_error().unwrap_or_default(),
+                    outcome = Outcome::PolicyDenied
+                );
                 Error::refused(
                     Outcome::PolicyDenied,
                     "the certificate chain and its key, which only this account may read",

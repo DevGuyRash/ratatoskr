@@ -499,8 +499,7 @@ pub enum Command {
     },
     /// Prepare a recovery on a separate channel.
     Recover(JsonArgs),
-    /// Report a message to a space's moderator.
-    #[command(args_conflicts_with_subcommands = true)]
+    #[command(about = OperationId::Report.spec().description, args_conflicts_with_subcommands = true)]
     Report {
         #[command(flatten)]
         args: JsonArgs,
@@ -732,15 +731,21 @@ pub struct EnrollArgs {
     /// With `--admit-device`: the code the second device shows.
     #[arg(long, requires = "admit_device")]
     pub code: Option<String>,
-    /// Make the security keys that are plugged in the controllers of this principal, in the place of
+    /// With --approve-device-code, confirm through the running daemon. Otherwise
+    /// make the security keys that are plugged in the controllers of this principal, in the place of
     /// the keys on this computer. Again: renew them, add a second one, or finish what had to wait.
-    #[arg(long, conflicts_with_all = ["add_device", "admit_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket", "args"])]
+    #[arg(long, conflicts_with_all = ["add_device", "admit_device", "device_code", "poll_device_code", "new_device", "issue_ticket", "ticket"])]
     pub security_key: bool,
     /// The security keys' devices, as `fido2-token -L` lists them, where others are plugged in too.
     #[arg(long, value_name = "DEVICE", requires = "security_key")]
     pub key_device: Vec<String>,
     /// The security key you lost, as `rtk controller get` names it: the new one takes its place.
-    #[arg(long, value_name = "KEY", requires = "security_key")]
+    #[arg(
+        long,
+        value_name = "KEY",
+        requires = "security_key",
+        conflicts_with = "approve_device_code"
+    )]
     pub lost_key: Option<String>,
     /// Enroll this workspace as a new device of an existing principal (§4.4); `--args` carries
     /// the step of the out-of-band device link.
@@ -2532,6 +2537,19 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         return Ok(invocation);
     }
     if args.security_key {
+        if let Some(ticket) = &args.approve_device_code {
+            let selection = serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
+            let mut invocation = Invocation::new(OperationId::Enroll, Vec::new());
+            invocation.decision = Some(crate::session::Decision::DeviceCode {
+                devices: args.key_device.clone(),
+                ticket: ticket.clone(),
+                selection,
+            });
+            return Ok(invocation);
+        }
+        if args.args.is_some() {
+            return Err(SurfaceError::Malformed);
+        }
         let lost = args
             .lost_key
             .as_deref()
@@ -6267,7 +6285,7 @@ where
         }
     }
     let approval = match &cli.command {
-        Command::Enroll(args) => args.approve_device_code.clone(),
+        Command::Enroll(args) if !args.security_key => args.approve_device_code.clone(),
         _ => None,
     };
     let agreed = matches!(&cli.command, Command::Join { link, .. } if link.accept_disclosure);
@@ -6639,6 +6657,14 @@ where
         operation,
         Duration::from_secs(cli.timeout_seconds.max(least)),
     );
+    if matches!(operation, OperationId::Report | OperationId::ReportPreserve) {
+        eprintln!("{}", operation.spec().description);
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Disclosure,
+            "warned about file keys before preparing a report"
+        );
+    }
     if let Some(warning) = invocation
         .invited
         .as_ref()

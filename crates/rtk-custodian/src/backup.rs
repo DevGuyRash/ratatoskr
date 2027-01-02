@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::keys::{CustodianKeys, KeyBackup, WrappedSeeds};
 use crate::protocol::AcceptFacts;
 use rtk_crypto::{AeadNonce, KeyStore, Rng, X25519Public, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_proto::{CustodyBackup, SecretPayload};
 use rtk_types::{Generation, Outcome, PrincipalId, SecretHandleId, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -469,11 +470,18 @@ impl Custodian {
             let companion = crate::PolicyBundle::decode(&payload.policy)?
                 .pair
                 .is_some_and(|p| p.proof.statement.second == payload.handle.id());
+            let handle = payload.handle.id();
             match self.accept_restored(payload, facts).await {
                 Ok(_) if companion => {}
                 Ok(_) => count += 1,
                 Err(error) => {
-                    tracing::warn!(outcome = %error.outcome, "a backed-up secret was not restored")
+                    note!(
+                        Error,
+                        Step::Custodian,
+                        "a backed-up secret was not restored; the others go on",
+                        handle,
+                        outcome = error.outcome
+                    )
                 }
             }
         }

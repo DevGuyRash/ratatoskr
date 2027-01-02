@@ -8299,6 +8299,7 @@ async fn endpoint_questions(env: Env) {
         assert_eq!((snapshot.nonce, &snapshot.spaces), (asked, &vec![space]));
 
         let burns = rtk_broker::burn_feed::Query {
+            witnessed: None,
             space,
             after: 0,
             nonce: nonce(),

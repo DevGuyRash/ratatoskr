@@ -550,6 +550,27 @@ impl Left {
     }
 }
 
+/// Why a journaled recovery counts for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoredRecovery {
+    /// What it announces does not fit together.
+    Unfitting,
+    /// The identity has that device already.
+    KnownDevice,
+    /// The identity has used that device key already.
+    UsedKey,
+    /// The principal has no recovery code.
+    NoCode,
+    /// Its journal names another first recovery code than this device was told.
+    OtherCode,
+    /// The device that decides ended the recovery code.
+    CodeEnded,
+    /// It does not check against the recovery code in force.
+    Unchecked,
+    /// The identity was recovered too often.
+    TooOften,
+}
+
 /// A principal's history and the device set it makes, taken further one change at a time.
 #[derive(Clone)]
 pub struct History<'a> {
@@ -1171,27 +1192,24 @@ impl<'a> History<'a> {
         Tried::Counts
     }
 
-    /// What the recovery `record` changes behind all this, or why it counts for nothing here: `None`
-    /// where the principal has no code. It does not wait for its code: the 72 hours to object begin
-    /// where it stands, and nobody could object to it before it counts (§4.6).
+    /// What the recovery `record` changes behind all this, or why it counts for nothing here. It does
+    /// not wait for its code: the 72 hours to object begin where it stands, and nobody could object to it before it counts (§4.6).
     fn recovery(
         &self,
         record: &IdentityRecord,
-    ) -> std::result::Result<[DeviceSetChange; 2], Option<String>> {
-        let never = |why: &str| Some(why.to_owned());
-        let (certificate, code) = announced_device(record)
-            .ok_or_else(|| never("what it announces does not fit together"))?;
+    ) -> std::result::Result<[DeviceSetChange; 2], IgnoredRecovery> {
+        let (certificate, code) = announced_device(record).ok_or(IgnoredRecovery::Unfitting)?;
         if self.set.device(certificate.statement.device).is_some() {
-            return Err(never("the identity has that device already"));
+            return Err(IgnoredRecovery::KnownDevice);
         }
         if self
             .set
             .device_with(&certificate.statement.device_key)
             .is_some()
         {
-            return Err(never("the identity has used that device key already"));
+            return Err(IgnoredRecovery::UsedKey);
         }
-        let code_key = self.set.recovery_key().ok_or(None)?;
+        let code_key = self.set.recovery_key().ok_or(IgnoredRecovery::NoCode)?;
         let signer = code
             .rotation
             .statement
@@ -1199,20 +1217,16 @@ impl<'a> History<'a> {
             .as_ref()
             .map_or(code_key, |role| role.mandate.delegate);
         if self.contradicted {
-            return Err(never(
-                "its journal names another first recovery code than this device was told",
-            ));
+            return Err(IgnoredRecovery::OtherCode);
         }
         if self.void() && code.rotation.statement.role.is_none() {
-            return Err(never("the device that decides ended the recovery code"));
+            return Err(IgnoredRecovery::CodeEnded);
         }
         if code.signer != signer || !self.set.code_may_follow(&code.rotation.statement) {
-            return Err(never(
-                "it does not check against the recovery code in force",
-            ));
+            return Err(IgnoredRecovery::Unchecked);
         }
         let IdentityRecord::Recovery { announcement, .. } = record else {
-            return Err(never("no recovery announcement"));
+            return Err(IgnoredRecovery::Unfitting);
         };
         let admitted = DeviceSetChange::Admitted {
             proof: crate::DeviceProof::recovery(announcement, &code.rotation.statement),
@@ -1220,7 +1234,7 @@ impl<'a> History<'a> {
             signer,
         };
         if !self.facts.has_room(&admitted) {
-            return Err(never("the identity was recovered too often"));
+            return Err(IgnoredRecovery::TooOften);
         }
         let next = DeviceSetChange::RecoveryRotated {
             rotation: code.rotation.clone(),
@@ -1231,7 +1245,7 @@ impl<'a> History<'a> {
     }
 
     /// Why the recovery `record` counts for nothing behind all this, if it is one.
-    pub fn ignored(&self, record: &IdentityRecord) -> Option<Option<String>> {
+    pub fn ignored(&self, record: &IdentityRecord) -> Option<IgnoredRecovery> {
         self.recovery(record).err()
     }
 

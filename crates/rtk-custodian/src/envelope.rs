@@ -48,7 +48,7 @@ pub struct PolicyBundle {
     pub activation: Option<Signed<rtk_proto::CeremonyConfirmation>>,
     /// The creator controllers' pass-through grants, each to one named recipient.
     #[serde(default)]
-    pub grants: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
+    pub grants: Vec<rtk_secrets::policy::SignedGrant>,
 }
 
 /// The relaying custodian's signed statement of the leakage bits it transferred to a child

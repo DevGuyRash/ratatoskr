@@ -5885,7 +5885,7 @@ async fn high_value_same_cell_uses_queue_before_release_admission() {
     let controller =
         rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Controller);
     let grant = || GrantFacts {
-        grant: Signed::sign(
+        grant: rtk_secrets::policy::SignedGrant::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::HighValueWrite,
                 creator: creator.principal,
@@ -5900,7 +5900,8 @@ async fn high_value_same_cell_uses_queue_before_release_admission() {
             &controller,
         )
         .unwrap(),
-        key: controller.verifying_key(),
+        key: Some(controller.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,
@@ -7387,7 +7388,7 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 _ => "write side effects: reviewed, not tested (T-ORP-CHANNEL)",
             };
             let grants = vec![
-                Signed::sign(
+                rtk_secrets::policy::SignedGrant::sign(
                     ControllerGrant {
                         kind,
                         creator: creator.principal,

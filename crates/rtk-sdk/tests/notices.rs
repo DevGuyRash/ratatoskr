@@ -1831,6 +1831,7 @@ fn feed_page(
     let sign = |statement| Signed::sign(statement, &pki.broker).unwrap();
     rtk_broker::burn_feed::Page {
         query: rtk_broker::burn_feed::Query {
+            witnessed: None,
             space,
             after: 0,
             nonce: [0; 32],

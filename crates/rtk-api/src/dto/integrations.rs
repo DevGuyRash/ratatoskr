@@ -1064,6 +1064,9 @@ pub struct GatewayRequest {
 /// Public gateway declaration and delegates, never their credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GatewayView {
+    /// Native service process only. This supplies no agent execution class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub operator: String,

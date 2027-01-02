@@ -3,6 +3,7 @@
 //! supergroup is refused with the group's new number, and is made there.
 use super::transfer::{json_bytes, multipart, object, segment, whole};
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_types::HasOutcome;
 use serde_json::{Value, json};
 
@@ -128,7 +129,12 @@ impl Custodian {
                 )
                 .await
             {
-                tracing::debug!(outcome = %error.outcome(), "a Telegram button was not answered");
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "a Telegram button was not answered; it goes on showing as working",
+                    outcome = error.outcome()
+                );
             }
         }
         Ok((status, body))

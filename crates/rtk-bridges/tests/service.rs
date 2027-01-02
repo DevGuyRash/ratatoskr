@@ -183,9 +183,8 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
 async fn a_bridge_says_once_why_it_does_not_answer_an_invitation() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
-    let shown = shown::Shown::default();
-    let _guard = tracing::subscriber::set_default(shown.clone());
-    let lines = || shown.0.load(Ordering::SeqCst);
+    let lines = || shown::refusals(s.id, "this bridge was attached to a space and");
+    assert_eq!(lines(), 0);
     for (invitation, said) in [(vec![1], 1), (vec![2], 2)] {
         let _: rtk_broker::wire::Accepted =
             s.a.request(
@@ -231,11 +230,11 @@ async fn an_answer_that_cannot_be_read_is_told_once() {
         recipient: None,
     };
     let _: rtk_broker::wire::Accepted = s.m.request(&submit, sdk::WAIT).await.unwrap();
-    let shown = shown::Shown::default();
-    let _guard = tracing::subscriber::set_default(shown.clone());
+    let lines = || shown::refusals(s.id, "the answer of the bridge cannot be read here");
+    assert_eq!(lines(), 0);
     for _ in 0..3 {
         assert!(!drive(&s, &s.attacher).await.unwrap());
-        assert_eq!(shown.0.load(Ordering::SeqCst), 1);
+        assert_eq!(lines(), 1);
     }
 }
 

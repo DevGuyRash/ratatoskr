@@ -832,10 +832,8 @@ impl Custodian {
                 room,
                 action,
             } => {
-                // The SDK records device keys on tracing spans, including
-                // when reopening an account. Keep its spans out of logs.
-                // The enclosing bound use still journals the typed outcome.
-                use tracing::instrument::WithSubscriber as _;
+                // The use journals the typed outcome. The SDK records device keys on tracing
+                // spans, and no program of ours installs a subscriber that would keep them.
                 self.matrix_relay(
                     plan,
                     destination,
@@ -847,7 +845,6 @@ impl Custodian {
                     room,
                     action,
                 )
-                .with_subscriber(tracing::Dispatch::none())
                 .await?
             }
             Request::Notify { target, notice } if plan.platform == "email" => {

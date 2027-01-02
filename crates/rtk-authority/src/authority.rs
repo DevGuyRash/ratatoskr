@@ -358,6 +358,7 @@ pub(crate) enum RateTable {
 type RateBuckets = std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>;
 /// One org authority. Storage types are the repository's existing backend seam.
 pub struct Authority<P, J, K> {
+    pub(crate) trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) db: Database<P, J>,
     pub(crate) config: OrgConfiguration,
     configuration_signature: rtk_crypto::Signature,
@@ -508,6 +509,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             db.commit(tx).await?;
         }
         let authority = Self {
+            trace: Default::default(),
             db,
             restore_status,
             config,
@@ -1955,41 +1957,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record: &PrincipalRecord,
         code: Option<VerifyingKey>,
     ) -> Result<Option<rtk_identity::DeviceSet>> {
-        let first = &record.enrollment.certificate;
-        Ok(Some(match first.statement.admitted_by {
-            Admitter::Device(d) if d == first.statement.device => {
-                rtk_identity::DeviceSet::from_initial(
-                    first.clone(),
-                    &first.statement.device_key,
-                    code,
-                )?
-            }
-            Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
-                first.clone(),
-                self.root.certified(&record.authority_certificate),
-                &self.root,
-                first.statement.issued_at,
-                record.enrollment.credential.statement.kind,
-                code,
-            )?,
-            Admitter::Device(_) => {
-                let entry = self.kt_entry(record).await?;
-                let Some(proof) = entry.sponsored_admission() else {
-                    // Earlier records predate approval publication. They retain the existing
-                    // signed removal and addition checks, but cannot establish a new set.
-                    return Ok(None);
-                };
-                rtk_identity::DeviceSet::from_sponsored(
-                    first.clone(),
-                    proof,
-                    self.root.certified(&record.authority_certificate),
-                    &self.root,
-                    record.enrollment.credential.statement.kind,
-                    code,
-                )?
-            }
-            Admitter::RecoverySigner(_) => return Err(denied()),
-        }))
+        let sponsor = self.sponsor(record).await?;
+        initial_devices(record, code, &self.root, sponsor.as_ref())
+    }
+
+    pub(crate) async fn sponsor(
+        &self,
+        record: &PrincipalRecord,
+    ) -> Result<Option<Signed<rtk_proto::SponsoredAdmission>>> {
+        let first = &record.enrollment.certificate.statement;
+        if matches!(first.admitted_by, Admitter::Device(by) if by != first.device) {
+            return Ok(self.kt_entry(record).await?.sponsored_admission().cloned());
+        }
+        Ok(None)
     }
     /// The device set of `record`, with what the principal's journal changed in it.
     pub(crate) async fn device_set(
@@ -2628,3 +2608,41 @@ pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(
     "ratatoskr.authority.device-authentication",
     KeyClass::Device,
 );
+
+pub(crate) fn initial_devices(
+    record: &PrincipalRecord,
+    code: Option<VerifyingKey>,
+    root: &OrgRoot,
+    sponsor: Option<&Signed<rtk_proto::SponsoredAdmission>>,
+) -> Result<Option<rtk_identity::DeviceSet>> {
+    let first = &record.enrollment.certificate;
+    Ok(Some(match first.statement.admitted_by {
+        Admitter::Device(d) if d == first.statement.device => {
+            rtk_identity::DeviceSet::from_initial(first.clone(), &first.statement.device_key, code)?
+        }
+        Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
+            first.clone(),
+            root.certified(&record.authority_certificate),
+            root,
+            first.statement.issued_at,
+            record.enrollment.credential.statement.kind,
+            code,
+        )?,
+        Admitter::Device(_) => {
+            let Some(proof) = sponsor else {
+                // Earlier records predate approval publication. They retain the existing
+                // signed removal and addition checks, but cannot establish a new set.
+                return Ok(None);
+            };
+            rtk_identity::DeviceSet::from_sponsored(
+                first.clone(),
+                proof,
+                root.certified(&record.authority_certificate),
+                root,
+                record.enrollment.credential.statement.kind,
+                code,
+            )?
+        }
+        Admitter::RecoverySigner(_) => return Err(denied()),
+    }))
+}

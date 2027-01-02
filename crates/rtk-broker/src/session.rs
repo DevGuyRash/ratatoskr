@@ -5459,7 +5459,10 @@ pub fn archive_request(frame: &Frame, source: SpaceId) -> bool {
         (frame.cap.as_str(), frame.op.as_str()),
         (
             caps::SIGNATURE_BINDING,
-            "burn.sync" | crate::read_claim::READ_CLAIM | crate::cut::VOUCHED
+            "burn.sync"
+                | crate::read_claim::READ_CLAIM
+                | crate::read_claim::CLAIM_WITH_EVIDENCE
+                | crate::cut::VOUCHED
         ) | (AUTHORITY_CAP, wire::ops::BURN)
             | (
                 rtk_types::capabilities::FILE_USE,

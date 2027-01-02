@@ -1,5 +1,6 @@
 //! Fetch signed broker operator declarations for live labels (PRD §3.5 input 3 and §3.8).
 use crate::{Result, endpoint::EndpointRuntime, ops::domain};
+use rtk_env::log::{Step, note};
 use rtk_types::{HasOutcome, SpaceId};
 use std::future::Future;
 
@@ -63,7 +64,13 @@ impl EndpointRuntime {
                 .is_some()
             {
                 if let Err(error) = self.observe_operator(Some(space)).await {
-                    tracing::debug!(%space, outcome = %error.outcome(), "pair statement unavailable");
+                    note!(
+                        Debug,
+                        Step::Broker,
+                        "pair statement unavailable",
+                        space,
+                        outcome = error.outcome()
+                    );
                 }
                 continue;
             }

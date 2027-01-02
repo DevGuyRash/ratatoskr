@@ -8,6 +8,7 @@ use crate::{
     ExternalResponse, ExternalSystem, LookupAnswer, OutboxId, Result, SdkError,
 };
 pub use rtk_delivery::{DerivedContent, ExportSelection, ProjectionManifest};
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     ControlPayload, ControllerStatementBody, DerivativePolicy, DerivativeValue, DisclosedObject,
     DisclosurePath, ExternalPayload, HeaderBurnClass, Payload, RecipientClass, SealedBody, Signed,
@@ -632,10 +633,23 @@ pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
                 Ok(id) => {
                     waits = true;
                     ctx.tx.put(SAID_AGAIN, space.as_bytes(), &id)?;
-                    tracing::warn!(target: "rtk_sdk", %space, generation = next.cg, "a withdrawal of consent had not reached the members and is published again");
+                    note!(
+                        Warn,
+                        Step::Consent,
+                        "a withdrawal of consent had not reached the members and is published again",
+                        space,
+                        generation = next.cg
+                    );
                 }
                 Err(outcome) => {
-                    tracing::warn!(target: "rtk_sdk", %space, %outcome, "a lost withdrawal of consent was not published again");
+                    note!(
+                        Warn,
+                        Step::Consent,
+                        "a lost withdrawal of consent was not published again",
+                        space,
+                        generation = next.cg,
+                        outcome
+                    );
                 }
             }
         }
@@ -1785,14 +1799,23 @@ fn queue_decision(ctx: &mut Ctx<'_>, key: &[u8]) -> Result<Option<OutboxId>> {
         Ok(Some(decision)) => decision,
         Ok(None) => return Ok(None),
         Err(error) if crate::receive::permanent_fault(&error) => {
-            tracing::warn!(outcome=%error.outcome(), "unreadable derivative decision deferred");
+            note!(
+                Warn,
+                Step::Consent,
+                "unreadable derivative decision deferred",
+                outcome = error.outcome()
+            );
             return Ok(None);
         }
         Err(error) => return Err(error),
     };
     let digest = decision.digest()?;
     if digest.as_slice() != key {
-        tracing::warn!("misplaced derivative decision deferred");
+        note!(
+            Warn,
+            Step::Consent,
+            "misplaced derivative decision deferred: its key is not its digest"
+        );
         return Ok(None);
     }
     // Every device reads the principal's journal, but only a device
@@ -2014,7 +2037,12 @@ impl Endpoint {
             match crate::receive::verdict(result)? {
                 Ok(id) => sent |= id.is_some(),
                 Err(outcome) => {
-                    tracing::warn!(target:"rtk_sdk", %outcome,"derivative decision awaits publication")
+                    note!(
+                        Warn,
+                        Step::Consent,
+                        "derivative decision awaits publication",
+                        outcome
+                    )
                 }
             }
         }
@@ -4107,7 +4135,12 @@ fn retry_for(tx: &crate::store::Tx<'_>, key: &[u8]) -> BurnRetry {
     match tx.get::<BurnRetry>(BURN_RETRY, key) {
         Ok(Some(retry)) => return retry,
         Ok(None) => {}
-        Err(error) => tracing::warn!(outcome=%error.outcome(),"unreadable copy retry"),
+        Err(error) => note!(
+            Warn,
+            Step::Storage,
+            "unreadable copy retry; the copy is due at once",
+            outcome = error.outcome()
+        ),
     }
     (Timestamp::UNIX_EPOCH, 0, None)
 }
@@ -4238,7 +4271,13 @@ fn ready_burns(
                 }
                 ready.push((key.to_vec(), copy));
             }
-            Err(error) => tracing::warn!(outcome=%error.outcome(),"projection burn deferred"),
+            Err(error) => note!(
+                Warn,
+                Step::Message,
+                "burn of a copy deferred: its state is not readable",
+                attempts,
+                outcome = error.outcome()
+            ),
         }
         let delay = (5_000_u64 << attempts.min(6)).min(295_000) + spread;
         let next = ctx.now.saturating_add(DurationMs::from_millis(delay));
@@ -4343,7 +4382,12 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
         match tx.require(WATCH, key, "scheduled projection") {
             Ok(copy) => copies.push(copy),
             Err(error) => {
-                tracing::warn!(outcome=%error.outcome(),"projection watch deferred");
+                note!(
+                    Warn,
+                    Step::Message,
+                    "watch over a copy's source deferred to the next check",
+                    outcome = error.outcome()
+                );
                 check_at(tx, key, next_check(tx, now)?)?;
             }
         }
@@ -4530,7 +4574,13 @@ impl BrokerClient {
             .buffer_unordered(8);
         while let Some(result) = checks.next().await {
             if let Err(error) = result {
-                tracing::debug!(outcome=%error.outcome(),"projection check deferred");
+                note!(
+                    Warn,
+                    Step::Message,
+                    "whether a copy's source still stands was not checked; asked again when due",
+                    limit = ROUND,
+                    outcome = error.outcome()
+                );
             }
         }
         Ok(())
@@ -4589,13 +4639,26 @@ impl BrokerClient {
         });
         for (key, result) in futures::future::join_all(attempts).await {
             match result {
-                Err(_) => continue,
+                Err(_) => {
+                    note!(
+                        Warn,
+                        Step::Message,
+                        "burn of a copy got no answer in time; tried again when due",
+                        limit = ROUND
+                    );
+                    continue;
+                }
                 Ok(Ok(new)) => {
                     burned += usize::from(new);
                     self.endpoint.run(move |ctx| retire_burn(ctx, &key)).await?;
                 }
                 Ok(Err(error)) => {
-                    tracing::debug!(outcome=%error.outcome(),"projection deletion deferred");
+                    note!(
+                        Warn,
+                        Step::Message,
+                        "burn of a copy failed; tried again when due",
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

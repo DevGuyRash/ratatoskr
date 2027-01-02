@@ -392,7 +392,7 @@ impl Listener {
     ) -> Result<Self> {
         let path = inbound.path()?;
         let tls = Arc::new(RwLock::new(inbound.listener.tls()?));
-        let listener = tokio::net::TcpListener::bind(inbound.listener.listen).await?;
+        let listener = rtk_ipc::listen(inbound.listener.listen).await?;
         let router = Router::new()
             .route(&path, post(report))
             .route(&format!("{path}/media/{{token}}"), get(stream))

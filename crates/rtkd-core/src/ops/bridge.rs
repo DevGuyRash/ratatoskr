@@ -106,6 +106,7 @@ pub(crate) mod enabled {
         store::BridgeStore,
     };
     use rtk_env::Clock;
+    use rtk_env::log::{Step, note};
     use rtk_types::{PrincipalId, RegistrationId, SpaceId};
     use serde::{Deserialize, Serialize};
     use std::{collections::BTreeMap, sync::Mutex, time::Duration};
@@ -770,7 +771,14 @@ pub(crate) mod enabled {
         let kt = runtime.kt_reader().await.ok();
         match attach::invite(endpoint, &client, kt.as_ref(), &registration).await {
             Err(error) if rtk_bridges::bridge::transient(&error.0) => {
-                tracing::warn!(outcome = %error.0, "a bridge is not invited yet");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "a bridge is not invited yet; the worker tries again",
+                    space = held.space,
+                    registration = held.registration,
+                    outcome = error.0
+                );
             }
             invited => invited.map_err(domain)?,
         }
@@ -838,7 +846,13 @@ pub(crate) mod enabled {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the end of a bridge attachment is not said yet");
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "the end of a bridge attachment is not said yet; the worker says it",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
         }
@@ -953,7 +967,7 @@ pub(crate) mod enabled {
                 format!("The bridge carries nothing any more, but it is still a member and can read the space. This device does not know whether this attachment let it in. If it did, the bridge should leave once its service is online. If it does not leave and should go, any administrator takes it out with `rtk space remove {space} {bridge}`.")
             }
             Err(error) => {
-                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "whether a detached bridge is out is not known");
+                note!(Warn, Step::Bridge, "whether a detached bridge is out is not known", space, bridge, outcome = rtk_types::HasOutcome::outcome(&error));
                 "The bridge carries nothing any more. This device cannot tell whether it is still a member that can read the space: `rtk space get` lists who has to leave.".to_owned()
             }
         };
@@ -1222,7 +1236,13 @@ pub(crate) mod enabled {
         let views = visible(runtime, Some(message.space))
             .await
             .unwrap_or_else(|error| {
-                tracing::warn!(target: "rtk_service", %error, "the bridges of a burned message are not known");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "the bridges of a burned message are not known",
+                    message,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 Vec::new()
             });
         let mut copies = Vec::new();

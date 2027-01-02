@@ -33,6 +33,7 @@ use rtk_broker::wire::{
     AuthorityAccess, IdentityLog, IdentityLogProgress, IdentityLogRead, IdentityReceipt,
     IdentitySequenced, IdentitySubmit,
 };
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
     IdentityState, JournaledIdentity, RecoveryState, StatementRecord, StatementState,
@@ -310,11 +311,12 @@ fn verify_with(key: &rtk_crypto::VerifyingKey, notice: &IdentityNotice) -> Resul
     let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
         // The broker takes no such entry. Where one is there all the same, this device reads the
         // journal no further than that, and says so.
-        tracing::error!(
-            target: "rtk_sdk",
-            principal = %notice.receipt.statement.principal,
-            position = notice.receipt.statement.position,
-            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server"
+        note!(
+            Error,
+            Step::Journal,
+            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server",
+            principal = notice.receipt.statement.principal,
+            position = notice.receipt.statement.position
         );
         return Err(Outcome::Malformed.into());
     };
@@ -521,7 +523,14 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
     match tx.get::<IdentityNotice>(store, &key)? {
         Some(held) if held.receipt.statement == notice.receipt.statement => Ok(false),
         Some(_) => {
-            tracing::warn!(target: "rtk_sdk", "two identity events at one journal position");
+            note!(
+                Refused,
+                Step::Journal,
+                "two identity events at one journal position",
+                principal = notice.receipt.statement.principal,
+                position = notice.receipt.statement.position,
+                outcome = Outcome::PolicyDenied
+            );
             Err(Outcome::PolicyDenied.into())
         }
         None => {
@@ -875,12 +884,18 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
 }
 
 /// Why a statement that took effect changes nothing here, if it does not.
+#[track_caller]
 fn refused(applied: Result<()>) -> Option<Outcome> {
     let outcome = applied
         .err()
         .map(|error| rtk_types::HasOutcome::outcome(&error));
     if let Some(outcome) = outcome.as_ref().filter(|_| !awaits_input(&outcome)) {
-        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+        note!(
+            Refused,
+            Step::Consent,
+            "a matured controller statement could not take local effect",
+            outcome
+        );
     }
     outcome
 }
@@ -1149,7 +1164,13 @@ pub(crate) fn settle_peer(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Ident
                     // Its input has not reached this endpoint yet: tried again on a later call.
                     Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
                     Some(outcome) => {
-                        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a principal's role binding could not be installed");
+                        note!(
+                            Refused,
+                            Step::Admission,
+                            "a principal's role binding could not be installed",
+                            principal,
+                            outcome
+                        );
                     }
                     None => changed = true,
                 }
@@ -2850,17 +2871,32 @@ impl Endpoint {
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
             self.run(move |ctx| {
                 if let Ok(accepted) = &result
-                    && accepted.receipt.statement.validation.statement.permission == upgrade.permission
+                    && accepted.receipt.statement.validation.statement.permission
+                        == upgrade.permission
                     && Self::proves_membership(ctx, space, &accepted.receipt)?
                 {
-                    ctx.tx.put(MEMBERSHIP_UPGRADED, space.as_bytes(), &accepted.receipt)?;
-                    ctx.tx.delete("identity-membership-retry", space.as_bytes())?;
+                    ctx.tx
+                        .put(MEMBERSHIP_UPGRADED, space.as_bytes(), &accepted.receipt)?;
+                    ctx.tx
+                        .delete("identity-membership-retry", space.as_bytes())?;
                 } else {
-                    ctx.tx.put("identity-membership-retry", space.as_bytes(), &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
-                    tracing::warn!(target: "rtk_sdk", %space, "identity membership upgrade held; retry after one hour");
+                    ctx.tx.put(
+                        "identity-membership-retry",
+                        space.as_bytes(),
+                        &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    )?;
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "identity membership upgrade held; retry after one hour",
+                        space,
+                        answered = result.is_ok(),
+                        retry = rtk_types::DurationMs::from_hours(1)
+                    );
                 }
                 Ok(())
-            }).await
+            })
+            .await
         });
         for result in futures::future::join_all(submissions).await {
             result?;
@@ -2954,7 +2990,13 @@ impl Endpoint {
                 Ok(false) => {}
                 Err(error) => {
                     let principal = read.principal;
-                    tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "a member's identity journal was not read; asked again next round",
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                     self.run(move |ctx| {
                         ctx.tx.put(
                             MEMBER_ROUTE,
@@ -2972,7 +3014,13 @@ impl Endpoint {
             if let Some(reading) = read.reading
                 && let Err(error) = self.finish_member(reading, route).await
             {
-                tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a member's identity journal was read but not taken in; asked again next round",
+                    principal,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(())

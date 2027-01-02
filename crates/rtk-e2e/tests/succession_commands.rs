@@ -1136,12 +1136,45 @@ async fn group_journey(env: Env) {
     // The key behind the lost server's stamp is gone with it. Its signature still proves the
     // report, and the deputy can read it.
     let read = json!({"message":reported}).to_string();
+    let (status, text) = b.cli_human(&["report", "read", "--args", &read]).await;
+    assert!(
+        status.success() && text.contains("former-server-signed-delivery-tag-not-rechecked"),
+        "{text}"
+    );
     let read = done(&b, &["report", "read", "--args", &read]).await;
     assert_eq!(read["reason"], "see for yourself");
+    assert_eq!(
+        read["messages"][0]["evidence"], "former-server-signed-delivery-tag-not-rechecked",
+        "{read}"
+    );
     assert_eq!(read["messages"][0]["message"], json!(remark), "{read}");
     assert_eq!(read["messages"][0]["verified"], true, "{read}");
     assert_eq!(
         read["messages"][0]["content"]["text"], "a remark to report",
+        "{read}"
+    );
+    // Only the replacement can check the tag on a message it accepted.
+    let moved = dropbox::search(&a, group, "moved together").await[0].message;
+    let report = json!({
+        "messages":[moved], "context":[], "moderator":deputy.principal, "reason":"after the move"
+    })
+    .to_string();
+    let reported = done(&a, &["report", "--args", &report]).await["message"].clone();
+    until("the deputy has the new report", async || {
+        done(&b, &["report", "list", "--args", &listed]).await["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["report"] == reported)
+    })
+    .await;
+    let read = json!({"message":reported}).to_string();
+    let read = done(&b, &["report", "read", "--args", &read]).await;
+    assert_eq!(read["messages"][0]["message"], json!(moved), "{read}");
+    assert_eq!(read["messages"][0]["evidence"], "tag-checked", "{read}");
+    assert_eq!(read["messages"][0]["verified"], true, "{read}");
+    assert_eq!(
+        read["messages"][0]["content"]["text"], "moved together",
         "{read}"
     );
     let (_, denied) = former

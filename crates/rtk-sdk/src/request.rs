@@ -75,6 +75,7 @@ pub(crate) struct RequestRecord {
 pub(crate) const FEEDBACK_KEY: &str = "rtk-sdk.consent-feedback";
 const FEEDBACK: &[u8] = b"ratatoskr.consent-feedback";
 const RULE: &str = "dispatch-refusal-rule";
+const PRIVATE_DENIAL: &str = "dispatch-private-denial";
 
 pub(crate) fn feedback_key(ctx: &mut Ctx<'_>) -> Result<rtk_crypto::X25519Public> {
     let store = &ctx.inner.keystore;
@@ -102,21 +103,26 @@ pub(crate) fn record_refusal_rule(
     let Some(rule) = revealed_rule else {
         let world = crate::receive::dispatch_world(ctx, record, sender, thread, &payload.op)?;
         if let Some(manifest) = crate::consent::for_decision(ctx)?.manifest
-            && let Some(rule) = rtk_policy::denial_rule(
+            && rtk_policy::withdraws(
                 ctx.now,
                 &manifest,
                 rtk_proto::ConsentAction::Dispatch,
                 &world,
             )
         {
+            // Keep only that a rule applied. Diagnostics can be copied to
+            // other readers, including by the recipient itself (§21.5).
             ctx.tx.put(
-                RULE,
+                PRIVATE_DENIAL,
                 &crate::store::seq_key(message.space, message.seq),
-                &(
-                    rtk_policy::RuleRef::from_rule(rule),
-                    None::<rtk_crypto::HpkeEnvelope>,
-                ),
+                &(),
             )?;
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Consent,
+                "request declined without published feedback",
+                outcome = Outcome::DeclinedByExecutor
+            );
         }
         return Ok(());
     };
@@ -136,6 +142,22 @@ type Disclosure = (rtk_policy::RuleRef, Option<rtk_crypto::HpkeEnvelope>);
 
 pub(crate) fn disclosure(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Disclosure>> {
     tx.get(RULE, key)
+}
+
+/// An older endpoint also kept private rules in RULE. Without sealed
+/// feedback there is no evidence that the rule permitted disclosure.
+pub(crate) fn local_refusal(
+    tx: &Tx<'_>,
+    key: &[u8],
+) -> Result<(Option<rtk_policy::RuleRef>, bool)> {
+    if tx.exists(PRIVATE_DENIAL, key)? {
+        return Ok((None, true));
+    }
+    Ok(match disclosure(tx, key)? {
+        Some((rule, Some(_))) => (Some(rule), false),
+        Some((_, None)) => (None, true),
+        None => (None, false),
+    })
 }
 
 pub(crate) fn published_rule(

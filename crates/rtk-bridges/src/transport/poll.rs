@@ -4,6 +4,7 @@
 //! nothing else a stranger can put beside them is ever taken for something this bridge added.
 use super::*;
 use crate::ingest::{VerifiedEvent, connection_event};
+use rtk_env::log::{Step, note};
 use rtk_types::Timestamp;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,7 +130,12 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             skipped: vec![],
         };
         if reply["undecryptable"].as_u64().unwrap_or(0) > 0 {
-            tracing::warn!("Matrix message could not be decrypted");
+            note!(
+                Warn,
+                Step::Bridge,
+                "Matrix messages could not be decrypted and are skipped",
+                outcome = Outcome::DecryptFailed
+            );
             batch.skipped.push(Outcome::DecryptFailed);
         }
         for event in reply["chunk"]
@@ -193,7 +199,12 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         {
             *known = Known::default();
             // A homeserver restored from a backup does not know the tokens it gave out since.
-            tracing::warn!("the homeserver no longer knows this sync position; starting anew");
+            note!(
+                Warn,
+                Step::Bridge,
+                "the homeserver no longer knows this sync position; starting anew, messages since then may be missed",
+                status
+            );
             return Ok(PollBatch {
                 events: vec![],
                 next_cursor: None,
@@ -294,6 +305,12 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         }
         if !enqueue(sync, start)? || sync["restricted"] == true {
             known.missed.get_or_insert_with(|| start.to_owned());
+            note!(
+                Warn,
+                Step::Bridge,
+                "more Matrix rooms wait than one batch takes; the rest is read later",
+                restricted = sync["restricted"] == true
+            );
             batch.skipped.push(Outcome::Overloaded);
         }
         let mut budget = ROOM_BUDGET;
@@ -316,7 +333,12 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                     continue;
                 }
                 result => {
-                    tracing::warn!(outcome = %result.err().map_or(Outcome::TargetUnavailable, |e|e.0), "Matrix room deferred");
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "Matrix room read again next pass",
+                        outcome = result.err().map_or(Outcome::TargetUnavailable, |e| e.0)
+                    );
                     deferred.push(room);
                     continue;
                 }

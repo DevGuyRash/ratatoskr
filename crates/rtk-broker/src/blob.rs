@@ -8,6 +8,8 @@
 mod inventory;
 pub mod succession;
 
+use rtk_env::log::{Step, note};
+use rtk_types::HasOutcome;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -149,7 +151,14 @@ fn hex(bytes: &[u8]) -> String {
     data_encoding::HEXLOWER.encode(bytes)
 }
 
-fn io(_: std::io::Error) -> BrokerError {
+fn io(error: std::io::Error) -> BrokerError {
+    note!(
+        Error,
+        Step::Storage,
+        "a file operation in the blob storage failed",
+        os_error = error.raw_os_error().unwrap_or_default(),
+        development_detail = rtk_env::log::causes(&error)
+    );
     BrokerError::Failed("blob storage")
 }
 
@@ -440,12 +449,37 @@ where
         })
         .await
         {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "sequencer key rotation failed");
+            note!(
+                Warn,
+                Step::Storage,
+                "sequencer key rotation failed; tried again at the next sweep",
+                outcome = error.outcome(),
+                sweep = SWEEP
+            );
         }
         if let Err(error) = shared.blobs.sweep(&shared, shared.now()).await {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
+            note!(
+                Error,
+                Step::Storage,
+                "the sweep of ended files left some undeleted; tried again at the next one",
+                outcome = error.outcome(),
+                sweep = SWEEP
+            );
         }
     }
+}
+
+/// The sweep goes on after a fault in one space or file and returns only the last one.
+#[track_caller]
+fn left_for_next(space: SpaceId, error: BrokerError) -> BrokerError {
+    note!(
+        Warn,
+        Step::Storage,
+        "a space's ended files wait for the next sweep",
+        space,
+        outcome = error.outcome()
+    );
+    error
 }
 
 impl BlobStore {
@@ -898,13 +932,13 @@ impl BlobStore {
                 continue;
             }
             if let Err(error) = self.report_withheld(journals, id, now).await {
-                failure = Some(error);
+                failure = Some(left_for_next(id, error));
             }
             let deadlines = self.deadlines(id);
             let blobs = match entries(&space).await {
                 Ok(blobs) => blobs,
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Some(left_for_next(id, error));
                     continue;
                 }
             };
@@ -927,14 +961,14 @@ impl BlobStore {
                         })
                         .await
                     {
-                        failure = Some(error);
+                        failure = Some(left_for_next(id, error));
                         continue;
                     }
                 }
                 let upload = match self.upload(id, &hash).await {
                     Ok(upload) => upload,
                     Err(error) => {
-                        failure = Some(error);
+                        failure = Some(left_for_next(id, error));
                         continue;
                     }
                 };
@@ -952,7 +986,7 @@ impl BlobStore {
                     blob: hash,
                 };
                 if let Err(error) = self.remove(journals, &request, upload, None, now).await {
-                    failure = Some(error);
+                    failure = Some(left_for_next(id, error));
                 }
             }
         }
@@ -993,11 +1027,17 @@ impl BlobStore {
         if due > now {
             if told != Some(due) {
                 withheld.insert(space, due);
-                tracing::warn!(%space, until = %due.rfc3339(), "cleanup of withheld files deferred");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "cleanup of withheld files deferred",
+                    space,
+                    until = due
+                );
             }
         } else if told.is_some() {
             withheld.remove(&space);
-            tracing::info!(%space, "withheld files released");
+            note!(Info, Step::Storage, "withheld files released", space);
         }
         Ok(())
     }
@@ -1111,7 +1151,14 @@ impl BlobStore {
         .await?;
         tx.commit().await?;
         if now > end.saturating_add(rtk_types::DurationMs::from_days(1)) {
-            tracing::warn!("file removal exceeded 24 hours");
+            note!(
+                Warn,
+                Step::Storage,
+                "file removal exceeded 24 hours",
+                space,
+                ended = end,
+                now
+            );
         }
         rtk_env::failpoint!("blob.after_inventory_delete")
             .map_err(|_| BrokerError::Failed("blob directory removal interrupted"))?;

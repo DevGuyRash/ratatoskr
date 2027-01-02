@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use common::broker::JournalPage;
 use common::recovery::{Device, device_key, journaled, objection, signed, with_code};
@@ -21,49 +21,22 @@ use rtk_sdk::{
     BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, Endpoint, IdentityNotice,
     PrincipalFacts, SpaceKind,
 };
+use rtk_testkit::logged;
 use rtk_types::{
     ControllerSeparation, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId,
     Timestamp,
 };
-use tracing_subscriber::prelude::*;
 
-/// What the program logged in this process, from the first call on.
-fn logged() -> &'static Mutex<Vec<u8>> {
-    struct Log;
-    impl std::io::Write for Log {
-        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-            logged().lock().unwrap().write(line)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    static LOGGED: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    LOGGED.get_or_init(|| {
-        let only = tracing_subscriber::filter::Targets::new()
-            .with_default(tracing::Level::WARN)
-            .with_target("rtk_sdk::device_history", tracing::Level::DEBUG);
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(|| Log)
-            .finish()
-            .with(only)
-            .init();
-        Mutex::default()
-    })
-}
-
-/// The lines that say that a recovery of `principal` on `device` is ignored, and why.
+/// The sentences that say that a recovery of `principal` on `device` is ignored, and why.
 fn ignored(principal: PrincipalId, device: DeviceId) -> Vec<String> {
-    let log = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
-    let names = [
-        "a recovery of an identity is ignored".to_owned(),
-        principal.to_string(),
-        device.to_string(),
-    ];
-    log.lines()
-        .filter(|line| names.iter().all(|name| line.contains(name)))
+    logged()
+        .iter()
+        .filter(|row| {
+            row["fields"]["principal"] == principal.to_string()
+                && row["fields"]["device"] == device.to_string()
+        })
+        .filter_map(|row| row["sentence"].as_str())
+        .filter(|sentence| sentence.starts_with("a recovery of an identity is ignored"))
         .map(str::to_owned)
         .collect()
 }
@@ -3986,17 +3959,17 @@ impl Journal {
     /// How many entries about Alice's devices there were, and how many steps Bob took, each time that
     /// he derived her devices since the caller's snapshot. Other readers keep their lines.
     fn derived_since(&self, offset: usize) -> Vec<(f64, f64)> {
-        let log = logged().lock().unwrap()[offset..].to_vec();
-        let log = String::from_utf8(log).unwrap();
         let principal = self.met.alice.principal.to_string();
-        let number = |line: &str, name: &str| -> f64 {
-            let (_, rest) = line.split_once(name).unwrap();
-            let end = rest.find(' ').unwrap_or(rest.len());
-            rest[..end].trim().parse().unwrap()
-        };
-        log.lines()
-            .filter(|line| line.contains("derived the devices") && line.contains(&principal))
-            .map(|line| (number(line, "entries="), number(line, "steps=")))
+        logged()[offset..]
+            .iter()
+            .filter(|row| {
+                row["sentence"] == "derived the devices of an identity"
+                    && row["fields"]["principal"] == principal.as_str()
+            })
+            .map(|row| {
+                let number = |name: &str| row["fields"][name].as_f64().unwrap();
+                (number("entries"), number("steps"))
+            })
             .collect()
     }
 
@@ -4369,7 +4342,7 @@ async fn the_pages_of_a_journal_are_taken_on_together() {
     let journal = Journal::new(20_120, |_| Vec::new()).await;
     let records = journal.many_keys(&journal.phone, 1_000);
     journal.met.broker.keep_journal(journal.listed(records));
-    let offset = logged().lock().unwrap().len();
+    let offset = logged().len();
     assert_eq!(journal.met.read_by(0).await.rotations.len(), 1_000);
     let entries: Vec<_> = journal
         .derived_since(offset)
@@ -4750,7 +4723,7 @@ async fn code_history_work_is_bounded_per_entry_in_each_derivation() {
     for changes in [64, 256, 257] {
         let count = changes + 2;
         j.met.broker.keep_journal(entries[..count].to_vec());
-        let offset = logged().lock().unwrap().len();
+        let offset = logged().len();
         let read = j.met.read_by(0).await;
         assert_eq!(read.recovery_changes.len(), changes);
         let work = j.derived_since(offset);

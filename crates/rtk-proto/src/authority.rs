@@ -184,6 +184,9 @@ pub enum AuthorityEvent {
         space: SpaceId,
         sender: DeviceId,
         receipt: Box<crate::Signed<crate::Receipt>>,
+        /// For a recipient-local burn, the broker's claim for the affected queue slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue: Option<Box<crate::Signed<crate::Receipt>>>,
     },
     /// A burn: the burn-feed entry.
     Burn(BurnNotice),

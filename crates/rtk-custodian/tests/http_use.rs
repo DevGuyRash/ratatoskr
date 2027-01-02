@@ -4396,7 +4396,7 @@ async fn an_unreviewed_adapter_use_needs_the_creator_reveal_equivalent_grant() {
         &mut rtk_crypto::rand_core::OsRng,
         rtk_crypto::KeyClass::Controller,
     );
-    let grant = rtk_proto::Signed::sign(
+    let grant = rtk_secrets::policy::SignedGrant::sign(
         rtk_secrets::policy::ControllerGrant {
             kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
             creator: world.creator.principal,
@@ -4416,7 +4416,8 @@ async fn an_unreviewed_adapter_use_needs_the_creator_reveal_equivalent_grant() {
     let mut granted = call();
     granted.facts.grant = Some(rtk_custodian::protocol::GrantFacts {
         grant,
-        key: controller.verifying_key(),
+        key: Some(controller.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,

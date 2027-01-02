@@ -19,6 +19,7 @@
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
 //! the same machine; and files written back over the existing ones. Where the journals are kept
 //! elsewhere and went on since, `tenure` finds these out.
+use rtk_env::log::{Step, note};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -517,7 +518,12 @@ pub(crate) fn personal(
     if (origin.exists() || directory.join("generation").exists())
         && !records.join("primary").exists()
     {
-        tracing::warn!(target:"rtk_service", "missing progress in {}. Cannot check for rollback. {advice}", records.display());
+        note!(
+            Warn,
+            Step::Storage,
+            "the record of this server's progress is missing, so nothing shows whether its state was set back; stop the original, and if anything may be missing start once with --restored",
+            development_detail = records.display().to_string()
+        );
     }
     Ok(Personal {
         records,
