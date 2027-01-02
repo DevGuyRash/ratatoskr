@@ -22,7 +22,14 @@ const CONNECTIONS: usize = 256;
 
 static UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn record_failure(_: &io::Error) {
+fn record_failure(error: &io::Error) {
+    rtk_crypto::log::note!(
+        Warn,
+        rtk_crypto::log::Step::Ipc,
+        "the service supervisor did not open a local connection",
+        os_error = error.raw_os_error().unwrap_or_default(),
+        development_detail = error.to_string()
+    );
     UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -36,7 +43,7 @@ fn unavailable() -> io::Error {
 fn io_error(error: IpcError) -> io::Error {
     match error {
         IpcError::Io(error) => error,
-        _ => unavailable(),
+        error => io::Error::new(io::ErrorKind::AddrNotAvailable, error.to_string()),
     }
 }
 async fn say(stream: &mut LocalStream, text: &str) -> io::Result<()> {
@@ -147,12 +154,10 @@ async fn register(address: SocketAddr) -> io::Result<super::Listening> {
                 }
             });
         }
-        record_failure(&unavailable());
-        rtk_crypto::log::note!(
-            Warn,
-            rtk_crypto::log::Step::Ipc,
-            "the service supervisor stopped forwarding local connections"
-        );
+        record_failure(&io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "the service supervisor stopped forwarding local connections",
+        ));
     });
     Ok(super::Listening {
         socket: inside,

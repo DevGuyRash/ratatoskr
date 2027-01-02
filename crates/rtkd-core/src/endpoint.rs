@@ -674,6 +674,22 @@ impl EnrollAs {
     }
 }
 
+/// For the log: which step of starting the own broker the system refused. The answer names neither.
+macro_rules! failed {
+    ($step:literal) => {
+        |error: std::io::Error| {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Broker,
+                $step,
+                os_error = error.raw_os_error().unwrap_or_default(),
+                development_detail = error.to_string()
+            );
+            Error::from(error)
+        }
+    };
+}
+
 impl EndpointRuntime {
     /// Retire a stopped endpoint locally before reconnecting (§4.6).
     pub fn suspect_device(state_dir: &Path) -> Result<()> {
@@ -2150,12 +2166,16 @@ impl EndpointRuntime {
                     rtk_env::log::Step::Broker,
                     "previous broker port unavailable, existing URLs may stop resolving"
                 );
-                bind(0).await?
+                bind(0).await
             }
-            result => result?,
-        };
+            result => result,
+        }
+        .map_err(failed!(
+            "could not listen on a loopback address for the own broker"
+        ))?;
         let port = listener.address.port();
-        std::fs::write(&saved, port.to_string())?;
+        std::fs::write(&saved, port.to_string())
+            .map_err(failed!("could not write the own broker's port file"))?;
         rtk_sdk::local_broker::prepare(&directory, self.anchor(&identity), port)
             .map_err(|error| assembly(error, "embedded broker provisioning"))?;
         rtk_sdk::local_broker::provision_endpoint(&directory, &self.endpoint)
@@ -2194,7 +2214,8 @@ impl EndpointRuntime {
             .arg(directory.join("broker.toml"))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
-            .spawn()?;
+            .spawn()
+            .map_err(failed!("could not start the own broker's process"))?;
         let mut session = BrokerSession::new(
             &self.endpoint,
             Arc::new(rtk_sdk::BrokerClient::start_bootstrap(

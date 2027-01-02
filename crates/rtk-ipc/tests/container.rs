@@ -5,10 +5,12 @@ use rtk_crypto::private_fs;
 use rtk_ipc::{PeerListener, connect_stream, current_user_id, read_frame, write_frame};
 use std::{
     fs::File,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use win_custody::{
     AppContainerAccess, AppContainerProfile, Job, JobLimits, Launch, ProcessAccess, anonymous_pipe,
 };
@@ -87,11 +89,34 @@ async fn contained_part() {
         .to_string();
     assert!(error.contains(r"server\open"), "{error}");
 
-    assert_eq!(hear(&door(&place)).await, b"served");
-    answer(&socket(&place), 2, || {
-        File::create(place.join("server").join("ready")).unwrap();
-    })
-    .await;
+    // Its own broker is a process of its own, which starts in the same container.
+    let mut broker = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "contained_part"])
+        .env_clear()
+        .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    assert!(broker.wait().unwrap().success());
+
+    // Programs outside reach what it listens on through the process that started it.
+    let listening = rtk_ipc::listen((Ipv4Addr::LOCALHOST, 0).into())
+        .await
+        .unwrap();
+    let socket = socket(&place);
+    let pipe = answer(&socket, 2, || {
+        let address = place.join("server").join("address");
+        std::fs::write(&address, listening.address.to_string()).unwrap();
+        std::fs::rename(address, place.join("server").join("ready")).unwrap();
+    });
+    let loopback = async {
+        let (mut caller, _) = listening.socket.accept().await.unwrap();
+        caller.write_all(b"served").await.unwrap();
+        caller.shutdown().await.unwrap();
+    };
+    tokio::join!(pipe, loopback);
 }
 
 fn permit(path: &Path, grants: &[String]) {
@@ -114,6 +139,7 @@ fn start(profile: &AppContainerProfile, job: &Job, program: &Path, place: &Path)
         .app_container(profile)
         .env(ROLE, role)
         .env(PLACE, place)
+        .env(rtk_ipc::door::DOOR, door(place))
         .stdin(&input)
         .stdout(&said)
         .stderr(&said)
@@ -194,11 +220,10 @@ async fn contained_service(reached: bool) {
     let job = Job::create(&JobLimits::new().kill_on_close(true)).unwrap();
     rtk_ipc::contained(&account, SERVER, &place.join("server"));
     let (serving, door_path) = (program("server.exe", &server), door(&place));
-    let (sender, opened) = tokio::sync::oneshot::channel();
-    let door = tokio::spawn(async move {
-        answer(&door_path, 1, || sender.send(()).unwrap()).await;
-    });
-    opened.await.unwrap();
+    let door = PeerListener::bind(&door_path, current_user_id())
+        .await
+        .unwrap();
+    let door = tokio::spawn(rtk_ipc::door::serve(door));
     let running = start(&server, &job, &serving, &place);
     let ready = place.join("server").join("ready");
     let deadline = std::time::Instant::now() + LIMIT;
@@ -213,7 +238,11 @@ async fn contained_service(reached: bool) {
         running.finish("server");
         panic!("the contained server ended early");
     }
-    door.await.unwrap();
+    let address = std::fs::read_to_string(ready).unwrap();
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut said = String::new();
+    stream.read_to_string(&mut said).await.unwrap();
+    assert_eq!(said, "served");
 
     if reached {
         assert_eq!(hear(&socket(&place)).await, b"served");
@@ -223,6 +252,7 @@ async fn contained_service(reached: bool) {
         running.process.terminate(1).unwrap();
         running.process.wait(Some(LIMIT)).unwrap();
     }
+    door.abort();
     server.delete().unwrap();
     client.delete().unwrap();
 }
